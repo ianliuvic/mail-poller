@@ -26,6 +26,7 @@ class Vault:
         self.aid = adapter.id
         self.account = adapter.account
         self.cfg = cfg or json.loads(config_path().read_text())
+        self.deep_enabled = self.cfg.get("deep_enabled") is True
         if self.cfg["owner"] != self.aid:
             raise PermissionError("owner")
         if self.cfg["r2"] and self.cfg["r2"].get("owner") != self.aid:
@@ -206,7 +207,11 @@ class Vault:
 
     def work(self, stage, context=None, notify=None, followup=None):
         # A lost connection releases the row lock. No out-of-band lease to expire.
+        if stage == "deep" and not self.deep_enabled:
+            return False
         with self.db() as c:
+            if stage == "deep":
+                c.execute("SET LOCAL idle_in_transaction_session_timeout = '20min'")
             m = c.execute(
                 """SELECT m.*,j.attempts FROM jobs j JOIN messages m ON j.message=m.id
                 WHERE j.stage=%s AND j.state='pending' AND j.due<=now() AND m.owner_id=%s
@@ -229,6 +234,10 @@ class Vault:
                             "UPDATE messages SET objects=%s WHERE id=%s",
                             (Jsonb(objects), m["id"]),
                         )
+                    elif stage == "deep":
+                        import deep
+
+                        state = deep.process(self, c, m)
                     elif stage == "followup":
                         if not m["live"] or m["direction"] != "received":
                             raise src.Review("silent")
@@ -252,6 +261,20 @@ class Vault:
                     if isinstance(e, src.Review) or m["attempts"] >= 4
                     else "pending"
                 )
+            if (
+                stage == "archive"
+                and self.deep_enabled
+                and m["live"]
+                and state in ("done", "review")
+            ):
+                # A failed archive still permits a body-only report. If repaired,
+                # re-evaluate the new object manifest without touching delivery.
+                self.enqueue(c, m["id"], "deep")
+                if state == "done":
+                    c.execute(
+                        "UPDATE jobs SET state='pending',attempts=0,due=now(),error=NULL WHERE message=%s AND stage='deep' AND state IN ('done','review')",
+                        (m["id"],),
+                    )
             c.execute(
                 """UPDATE jobs SET state=%s,error=%s,attempts=attempts+1,due=now()+%s*interval '1 second'
                 WHERE message=%s AND stage=%s""",
@@ -269,7 +292,10 @@ class Vault:
                     print("vault", stage, type(e).__name__, flush=True)
                 time.sleep(5)
 
-        for stage in ("fetch", "screen", "archive", "notify", "followup"):
+        stages = ["fetch", "screen", "archive", "notify", "followup"]
+        if self.deep_enabled:
+            stages.append("deep")
+        for stage in stages:
             threading.Thread(target=loop, args=(stage,), daemon=True).start()
 
     def status(self):
@@ -300,6 +326,7 @@ def cli():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("review")
+    sub.add_parser("deep-search")
     s = sub.add_parser("search")
     s.add_argument("--thread", action="store_true")
     b = sub.add_parser("backfill")
@@ -309,7 +336,7 @@ def cli():
     b.add_argument("--limit", type=int, default=50)
     r = sub.add_parser("retry")
     r.add_argument("message", type=int)
-    r.add_argument("stage", choices=["screen", "archive", "fetch"])
+    r.add_argument("stage", choices=["screen", "archive", "fetch", "deep"])
     args = p.parse_args()
     with accounts.registry() as db:
         a = db["accounts"][args.id]
@@ -329,6 +356,21 @@ def cli():
                     json.dumps(
                         c.execute(
                             "SELECT message,stage,attempts,error FROM jobs WHERE state='review' ORDER BY message LIMIT 100"
+                        ).fetchall()
+                    )
+                )
+            elif args.cmd == "deep-search":
+                query = input().strip()
+                if not query:
+                    raise ValueError("empty")
+                print(
+                    json.dumps(
+                        c.execute(
+                            """SELECT d.message,m.folder,m.epoch,m.uid,d.version,d.model,d.state,d.report
+                    FROM deep_results d JOIN messages m ON m.id=d.message AND m.owner_id=d.owner_id
+                    WHERE d.owner_id=%s AND strpos(lower(d.report::text),lower(%s))>0
+                    ORDER BY d.updated DESC LIMIT 25""",
+                            (v.aid, query),
                         ).fetchall()
                     )
                 )
