@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import main
 
@@ -13,7 +13,8 @@ class ImapTimeoutTests(unittest.TestCase):
         result = main.imaplib_connect("imap.example.com", 993, "user", "password")
 
         self.assertIs(result, connection)
-        imap_ssl.assert_called_once_with("imap.example.com", 993, timeout=main.IMAP_TIMEOUT)
+        imap_ssl.assert_called_once_with("imap.example.com", 993, timeout=main.IMAP_TIMEOUT, ssl_context=ANY)
+        self.assertTrue(imap_ssl.call_args.kwargs['ssl_context'].check_hostname)
         connection.sock.settimeout.assert_called_once_with(main.IMAP_TIMEOUT)
         connection.login.assert_called_once_with("user", "password")
 

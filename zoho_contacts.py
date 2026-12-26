@@ -61,7 +61,7 @@ def _refresh_token():
     with urllib.request.urlopen(req, timeout=60) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     if "access_token" not in body:
-        raise RuntimeError(f"zoho token refresh failed: {body}")
+        raise RuntimeError('zoho token refresh failed')
     _token_cache["value"] = body["access_token"]
     _token_cache["expires_at"] = time.time() + int(body.get("expires_in", 3600)) - 60
     return _token_cache["value"]
@@ -90,7 +90,7 @@ def _call_getlistsubscribers(token, fromindex):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_contacts():
+def fetch_contacts(adapter):
     """Return list of active contacts: [{"email","first_name","last_name"}].
 
     Emails are lower-cased and de-duplicated (first occurrence wins).
@@ -98,6 +98,7 @@ def fetch_contacts():
     if not is_configured():
         raise RuntimeError("zoho contacts sync not configured (missing ZOHO_* / CAMPAIGNS_LISTKEY)")
     token = _access_token()
+    adapter.verify_contacts(token, LISTKEY)
     contacts = []
     seen = set()
     fromindex = 1
@@ -124,10 +125,11 @@ def fetch_contacts():
     return contacts
 
 
-def sync_contacts():
+def sync_contacts(adapter):
     """Fetch CAM-03 active contacts and write the cache file atomically."""
-    contacts = fetch_contacts()
+    contacts = fetch_contacts(adapter)
     payload = {
+        'account_id': adapter.id,
         "updated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
         "count": len(contacts),
         "contacts": contacts,
@@ -150,7 +152,7 @@ def seconds_until_next_midnight(tz_name):
     return max(1.0, (nxt - now).total_seconds())
 
 
-def subscribe_contact(email, first_name="", last_name=""):
+def subscribe_contact(adapter, email, first_name="", last_name=""):
     """Add/update a contact on the configured list via listsubscribe.
 
     With the list's signup form disabled, this adds directly (active) without
@@ -159,6 +161,7 @@ def subscribe_contact(email, first_name="", last_name=""):
     if not is_configured():
         raise RuntimeError("zoho contacts not configured (missing ZOHO_* / CAMPAIGNS_LISTKEY)")
     token = _access_token()
+    adapter.verify_contacts(token, LISTKEY)
     contact = {"Contact Email": email}
     if first_name:
         contact["First Name"] = first_name

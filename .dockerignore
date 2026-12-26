@@ -3,3 +3,10 @@ __pycache__
 *.pyc
 .gitignore
 README.md
+accounts-v1.json
+accounts/
+*.private.json
+.env*
+*.eml
+*.db*
+.ruff_cache/

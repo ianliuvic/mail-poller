@@ -17,10 +17,17 @@ DB_PATH = os.environ.get("NOTIFY_LEDGER_PATH", "/data/notify_ledger.db")
 _lock = threading.Lock()
 
 
+def was_claimed(key):
+    if not key or not os.path.isfile(DB_PATH):
+        return False
+    with sqlite3.connect(DB_PATH, timeout=1) as conn:
+        return bool(conn.execute('SELECT 1 FROM sent WHERE key=?', (key,)).fetchone())
+
+
 def claim(key):
     """Return True when this process is the first to claim `key`."""
     if not key:
-        return True
+        raise ValueError('notification requires a scoped key')
     try:
         with _lock:
             conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -37,6 +44,5 @@ def claim(key):
                 return cur.rowcount == 1
             finally:
                 conn.close()
-    except Exception:
-        # Fail open: a duplicate card is better than a silently dropped inquiry.
-        return True
+    except sqlite3.Error as exc:
+        raise RuntimeError('notification ledger unavailable') from exc

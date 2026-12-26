@@ -48,6 +48,9 @@ class FakeHandler:
 
 class TemplateApiTest(unittest.TestCase):
     def setUp(self):
+        old = tracking.PAGE_TOKEN
+        self.addCleanup(setattr, tracking, 'PAGE_TOKEN', old)
+        tracking.PAGE_TOKEN = 'testtoken'
         tracking.DB_PATH = os.path.join(tempfile.mkdtemp(), "tracking.db")
         tracking.init_db()
 
