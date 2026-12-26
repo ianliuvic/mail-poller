@@ -88,10 +88,10 @@
 ## 邮件打开追踪（像素）
 
 - 端点：`GET /t/<token>.gif` —— 返回 42 字节 1x1 透明 GIF，同时把这次命中写入 `/data/tracking.db`（SQLite，WAL）。
-- token = 收件人邮箱的 base64url（多收件人用逗号连接）。**不需要预注册**，第一次命中就建行。
+- 只统计已登记的 token。旧像素和扩展的兼容条件见 [迁移说明](ACCOUNTS.md)。
 - 面板：`/tracking`（需要 `TRACKING_PAGE_TOKEN`，通过 HTTPS 登录表单写入账号路径限定的 Cookie）。
 - 登记：`POST /api/tracking/register`（`X-Tracking-Key`，默认等于 `TRACKING_PAGE_TOKEN`）——
-  浏览器插件在插入像素时调用，让**还没被打开**的邮件也能出现在面板里；不登记的话只有被打开后才出现。
+  浏览器插件插入像素时调用，登记成功后才计数。
 - 数据：`GET /api/tracking`，使用登录 Cookie，返回汇总及事件明细。
 - 清理：`/api/tracking/purge?target=<邮箱或token>`，需登录。
 - 模板：`GET /api/templates`、`POST /api/templates/save`、`POST /api/templates/delete`。
@@ -102,7 +102,7 @@
 | 变量 | 说明 |
 | --- | --- |
 | `TRACKING_DB` | SQLite 路径，默认 `/data/tracking.db` |
-| `TRACKING_PAGE_TOKEN` | 面板口令；为空则面板公开（不要留空） |
+| `TRACKING_PAGE_TOKEN` | 面板口令；为空则面板关闭 |
 | `TRACKING_SELF_EMAILS` | 视为「自己打开」的地址，默认 `ian@wearhongxiu.com,service@wearhongxiu.com` |
 | `TRACKING_SELF_IPS` | 额外的自家出口 IP，逗号分隔 |
 | `TRACKING_DEDUPE_SECONDS` | 同一客户端瞬时重复命中折叠窗口，默认 10 秒 |

@@ -128,19 +128,22 @@ class Zoho(IMAP):
         e = self.env
         region = e.get("ZOHO_REGION")
         self.api_id = e.get("ZOHO_MAIL_ACCOUNT_ID", "")
-        if (
-            region in ("cn", "com")
-            and re.fullmatch("[0-9]+", self.api_id)
-            and all(e.get(k) for k in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN"))
+        if region in ("cn", "com") and all(
+            e.get(k) for k in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")
         ):
             if e.get("CAMPAIGNS_LISTKEY"):
                 self.capabilities.add("contacts")
+            if not re.fullmatch("[0-9]+", self.api_id):
+                return
             self.capabilities.add("draft")
             self.base = "https://mail.zoho." + ("com.cn" if region == "cn" else "com") + "/api/accounts"
 
     def verify_draft(self, sender, token):
         if "draft" not in self.capabilities or sender != self.account["user"] or not token:
             raise PermissionError("draft unavailable")
+        # A confirmed single-mailbox migration can keep the original OAuth grant.
+        if self.account.get("legacy") and self.env.get("LEGACY_ZOHO_BOUND") == self.id:
+            return f"{self.base}/{self.api_id}/messages"
         req = urllib.request.Request(self.base, headers={"Authorization": "Zoho-oauthtoken " + token})
         with urllib.request.urlopen(req, timeout=30) as response:
             accounts = json.load(response)["data"]
@@ -153,9 +156,12 @@ class Zoho(IMAP):
         return f"{self.base}/{self.api_id}/messages"
 
     def verify_contacts(self, token, listkey):
-        if "contacts" not in self.capabilities or self.env.get("CAMPAIGNS_LISTKEY") != listkey:
+        if (
+            not token
+            or "contacts" not in self.capabilities
+            or self.env.get("CAMPAIGNS_LISTKEY") != listkey
+        ):
             raise PermissionError("unverified campaign list")
-        self.verify_draft(self.account["user"], token)
 
 
 PROVIDERS = {"imap": IMAP, "zoho": Zoho}

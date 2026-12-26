@@ -28,10 +28,16 @@ python accounts.py remove "$ID"
 
 - `folder` 兼容旧单目录配置，默认 INBOX；其他目录使用服务器 IMAP 名称（含 modified UTF-7）。Gmail 仅限允许应用密码时；未接入 XOAUTH2、Graph 或 SMTP。普通 IMAP 默认只处理收件、已发送索引和本地追踪等，无 Zoho 能力。没有飞书接收配置不会外发通知；配好后才启用，避免漏通知。
 - 飞书接收目标、询盘 webhook、追踪口令、Zoho 邮箱 ID、refresh token 和营销列表不得跨账号共享。只有明确 `brand: hongxiu` 且提供 `DEEPSEEK_API_KEY` 才启用红绣分析；回复另需 `HONGXIU_RAG_TOKEN` 和账号目录内 `knowledge/voice.md`、`knowledge/reply-rules.md`。不要将客户资料写入共享品牌知识库。默认无品牌的账号只做普通收件。`integrations` 允许项见 `accounts.py`。无来源旧卡拒绝，回调须有飞书 token 和有效签名。
-- Zoho 草稿和联系人需有权读取 Zoho Mail `/api/accounts` 并核对 API 账号 ID 与主邮箱地址。草稿另需草稿权限，联系人另需指定列表及 Campaigns 权限，别名、缺权限或身份不匹配一律拒绝。IMAP UID 仅用于 IMAP 回查，回复引用 MIME Message-ID。无邮件发送接口。
+- Zoho 联系人只用本账号的 Campaigns 授权和唯一列表，无需 Mail 账号读取权限。保存草稿需 [ZohoMail.messages.CREATE](https://www.zoho.com/mail/help/api/post-save-draft-template.html)。已核实的单账号迁移可沿用原授权；新账号或凭据变化需要已有的 [ZohoMail.accounts.READ](https://www.zoho.com/mail/help/api/get-all-users-accounts.html) 核实 API ID 和主邮箱地址，缺权限时拒绝草稿，不自动扩权。IMAP UID 仅用于 IMAP 回查，回复引用 MIME Message-ID。无邮件发送接口。
 - 停用后运行 `python accounts.py credentials "$ID" < /run/secrets/rotation.json`，对象可含 `password` 或完整替换的 `integrations`。禁止改用户、主机、既有 Zoho ID、区域或列表。注册表 `/data/accounts-v1.json` 在本地以 0600 明文保存，务必限制挂载权限并加密卷和备份；不得直接编辑或单独重置注册表。
 - `python accounts.py history "$ID" INBOX --limit 100` 只归档最近 N 封原始 EML，按账号、目录摘要、UIDVALIDITY、UID 分开，最多 10000，不改实时游标、不分析、不通知。`python accounts.py attachment "$ID" "$KEY" 0 > /secure/file.bin` 按缓存中的完整 key 只读回查附件（从 0 计），校验账号、目录及 UIDVALIDITY。输出文件须存于私有目录，先设置 `umask 077`。
-- 每个账号的面板为 `/a/<ID>/tracking`，HTTPS 登录，`TRACKING_PAGE_TOKEN` 缺失则关闭。扩展需同步改用 `/a/<ID>/api/tracking/register`，POST JSON 带 `account_id` 及匹配的 `sender`，用 `X-Tracking-Key` 认证；像素 `/a/<ID>/t/<token>.gif` 只计已登记 token。旧无账号路径拒绝，既有像素不会再计数。每个账号的追踪、会话、模板、跟进、联系人、统计和报告均独立。WhatsApp 环境只允许明确迁移的单账号继承。
+- 每个账号的面板为 `/a/<ID>/tracking`，HTTPS 登录，`TRACKING_PAGE_TOKEN` 缺失则关闭。新扩展使用 `/a/<ID>/api/tracking/register`，POST JSON 带 `account_id` 及匹配的 `sender`，用 `X-Tracking-Key` 认证；像素 `/a/<ID>/t/<token>.gif` 只计已登记 token。每个账号的追踪、会话、模板、跟进、联系人、统计和报告均独立。WhatsApp 环境只允许明确迁移的单账号继承。
+
+## 原账号兼容条件
+
+- 只有显式迁移、处于启用状态的唯一原账号能接收旧路径。停用即撤销入口，删除后重加同邮箱不会继承旧入口。旧 `/t/` 只计已迁移或经旧扩展认证登记的令牌；未登记、仅能解码收件地址的旧链接无法确定来源，不计数。旧 `/api/templates` 系列和 `/api/tracking/register` 要求原账号的 `X-Tracking-Key`，登记另需匹配的发件邮箱，冲突的账号标识拒绝。迁移发现旧追踪记录存在其他发件人时停止，需人工核对。
+- 旧飞书卡必须通过原 verification token、应用 ID、接收群或操作者、旧通知账本、旧缓存、文件夹以及切换时 UID 范围和当前 UIDVALIDITY 检查。只有携带 `folder::uid` 的操作参与兼容；旧“加联系人”按钮没有邮件键，拒绝。旧草稿保存前另比对 IMAP 原文的发件人、主题、日期和缓存正文。缺任何证据时不执行。
+- 对于已核验的 `41b2dae` 单账号旧容器，若未显式设置 API 账号 ID，可在下方 `migrate` 后附加 `--legacy-source /run/legacy/main.py`，只读挂载旧镜像中 `/app/main.py`，仅当源码摘要固定匹配且旧发件地址与登录地址一致时导入历史 ID。不会执行旧源码。仅原 OAuth 客户端、密钥及刷新凭据匹配时复用原绑定。其他账号不继承。
 
 ## 首次部署与迁移
 

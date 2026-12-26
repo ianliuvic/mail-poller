@@ -17,6 +17,13 @@ DB_PATH = os.environ.get("NOTIFY_LEDGER_PATH", "/data/notify_ledger.db")
 _lock = threading.Lock()
 
 
+def was_claimed(key):
+    if not key or not os.path.isfile(DB_PATH):
+        return False
+    with sqlite3.connect(DB_PATH, timeout=1) as conn:
+        return bool(conn.execute('SELECT 1 FROM sent WHERE key=?', (key,)).fetchone())
+
+
 def claim(key):
     """Return True when this process is the first to claim `key`."""
     if not key:

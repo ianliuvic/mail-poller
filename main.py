@@ -50,6 +50,8 @@ import providers
 import socketserver
 import fcntl
 import hmac
+from pathlib import Path
+import sqlite3
 
 FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
@@ -1211,6 +1213,46 @@ def action_value(action, key):
     return {'account_id':ACCOUNT_ID, 'action':action, 'key':key, 'sig':sig}
 
 
+def legacy_action(header, event, value):
+    """Translate only an authenticated old card with an exact historical binding."""
+    if (not ADAPTER or not ADAPTER.account.get('legacy') or os.getenv('LEGACY_OWNER') != ACCOUNT_ID
+            or not FEISHU_APP_ID or header.get('app_id') != FEISHU_APP_ID or not RECEIVE_ID
+            or set(value) != {'action','key'} or value['action'] not in
+            ('view_original','draft_reply','guided_reply','save_draft')):
+        return None
+    if RECEIVE_ID_TYPE == 'chat_id':
+        target = event.get('context',{}).get('open_chat_id')
+    elif RECEIVE_ID_TYPE in ('open_id','user_id','union_id'):
+        target = event.get('operator',{}).get(RECEIVE_ID_TYPE)
+    else:
+        return None
+    if target != RECEIVE_ID:
+        return None
+    old_key = value['key']
+    folder, sep, raw_uid = old_key.rpartition('::')
+    if not sep or not re.fullmatch('[1-9][0-9]*', raw_uid) or folder not in ADAPTER.account['folders']:
+        return None
+    uid = int(raw_uid)
+    base = Path(MAIL_CACHE_FILE).parent
+    old = json.loads((base/'legacy-mail_cache.json').read_text()).get(old_key)
+    name = ADAPTER.account.get('name', ADAPTER.account['user'])
+    if not old or old.get('folder') != _folder_display(folder) or not notify_ledger.was_claimed(f'{name}::{old_key}'):
+        return None
+    scope = json.dumps([ACCOUNT_ID,folder])
+    baseline = json.loads((base/'legacy-cutover.json').read_text())[scope]
+    if uid > baseline['uid'] or load_state()[scope]['epoch'] != baseline['epoch']:
+        return None
+    key = ADAPTER.key(folder,baseline['epoch'],uid)
+    with _lock:
+        cache = load_mail_cache()
+        if key in cache and not cache[key].get('legacy'):
+            return None
+        if key not in cache:
+            cache[key] = dict(old,account_id=ACCOUNT_ID,legacy=True)
+            save_mail_cache(cache)
+    return action_value(value['action'],key)
+
+
 def authorized_action(value):
     try:
         action, key = value['action'], value['key']
@@ -1476,6 +1518,13 @@ def _do_save_draft(key):
 
         from_ = decode_mime(msg.get("From"))
         subject = decode_mime(msg.get("Subject"))
+        if entry.get('legacy'):
+            # UIDVALIDITY was unavailable before cutover. Never attach a draft to a reused UID.
+            body, _ = mailai.extract_body(msg)
+            date_text = parsedate_to_datetime(msg.get('Date')).strftime('%Y-%m-%d %H:%M')
+            if (not entry.get('body') or (from_,subject,date_text,body[:6000]) !=
+                    tuple(entry.get(k) for k in ('from','subject','date','body'))):
+                raise PermissionError('unverified legacy source')
         msg_id = (msg.get("Message-ID") or "").strip()
         refs = (msg.get("References") or "").strip()
         date = msg.get("Date") or ""
@@ -1547,6 +1596,11 @@ def handle_feishu_callback(body_bytes):
         value = action.get("value") or {}
         if not isinstance(value, dict):
             value = {"raw": value}
+        if 'account_id' not in value and 'sig' not in value:
+            try:
+                value = legacy_action(header,event,value) or {}
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
+                value = {}
         if not authorized_action(value):
             return {'toast':{'type':'error','content':'账号或邮件标识无效、已过期或操作未授权'}}
         form_value = action.get("form_value") or {}

@@ -163,7 +163,8 @@ def validate(db):
         require(re.fullmatch("[a-z][a-z0-9_-]{2,47}", aid) and aid == a["account_id"])
         if a.get("removed"):
             continue
-        check = {k: v for k, v in a.items() if k != "legacy"}
+        require(not a.get("legacy_source_verified") or a.get("legacy"))
+        check = {k: v for k, v in a.items() if k not in ("legacy", "legacy_source_verified")}
         require(normalize(check) == check)
         identity = (a["host"], a["user"].casefold())
         require(identity not in identities)
@@ -213,6 +214,19 @@ def migrate(a):
                 ):
                     old.backup(new)
                     require(new.execute("pragma integrity_check").fetchone() == ("ok",))
+                    if var == "TRACKING_DB" and new.execute("PRAGMA table_info(tracking)").fetchall():
+                        # Stamp only rows that existed at cutover. Never infer ownership from recipients.
+                        require(
+                            not new.execute(
+                                "SELECT 1 FROM tracking WHERE coalesce(sender,'')<>'' AND lower(trim(sender))<>lower(?) LIMIT 1",
+                                (a["user"],),
+                            ).fetchone()
+                        )
+                        new.execute("ALTER TABLE tracking ADD COLUMN legacy_owner TEXT")
+                        new.execute(
+                            "UPDATE tracking SET legacy_owner=? WHERE coalesce(sender,'')='' OR lower(trim(sender))=lower(?)",
+                            (a["account_id"], a["user"]),
+                        )
             elif src.is_dir():
                 require(not any(p.is_symlink() for p in src.rglob("*")))
                 shutil.copytree(src, target)
@@ -227,7 +241,7 @@ def migrate(a):
                     for k in json.loads(state.read_text())
                 )
             )
-        # Old locators lack UIDVALIDITY. Retain them for review only.
+        # Keep old locators separate. Only a verified legacy callback can use them.
         for var in ("STATE_FILE", "MAIL_CACHE_FILE", "SENT_SET_FILE"):
             path = staging / FILES[var]
             if path.exists():
@@ -235,7 +249,27 @@ def migrate(a):
         staging.rename(dest)
 
 
-def initialize(legacy=False, brand=None, quarantine=False):
+def import_legacy_zoho(a, source):
+    """Read only known constants, never execute legacy code or assume a default identity."""
+    content = Path(source).read_bytes()
+    require(
+        hashlib.sha256(content).hexdigest()
+        == "098eeeeeb0f802e8ad74e12e770a7fbeac25756bfa22b04fef63f13e9ebddd2e"
+    )
+    require(a.get("legacy") and a["provider"] == "zoho")
+    old_sender = re.search(r'^REPLY_FROM_ADDR = "([^"\n]+)"$', content.decode(), re.MULTILINE)
+    old_id = re.search(
+        r'^ZOHO_MAIL_ACCOUNT_ID = os.environ.get\("ZOHO_MAIL_ACCOUNT_ID", "([0-9]+)"\)$',
+        content.decode(),
+        re.MULTILINE,
+    )
+    require(old_sender and old_id and old_sender[1].casefold() == a["user"].casefold())
+    require(not a["integrations"].get("ZOHO_MAIL_ACCOUNT_ID"))
+    a["integrations"]["ZOHO_MAIL_ACCOUNT_ID"] = old_id[1]
+    a["legacy_source_verified"] = True
+
+
+def initialize(legacy=False, brand=None, quarantine=False, source=None):
     boxes = json.loads(os.environ.get("MAILBOXES_JSON", "[]"))
     require(isinstance(boxes, list))
     db = {"version": 1, "accounts": {}}
@@ -260,6 +294,10 @@ def initialize(legacy=False, brand=None, quarantine=False):
                 **{k: os.environ[k] for k in INTEGRATIONS if os.environ.get(k)},
                 **a["integrations"],
             }
+            if a["provider"] == "zoho":
+                a["integrations"].setdefault("ZOHO_REGION", "cn" if a["host"].endswith(".cn") else "com")
+            if source:
+                import_legacy_zoho(a, source)
         db["accounts"][aid] = a
     validate(db)
     if legacy:
@@ -268,14 +306,14 @@ def initialize(legacy=False, brand=None, quarantine=False):
 
 
 @contextlib.contextmanager
-def registry(write=False, init=None, brand=None):
+def registry(write=False, init=None, brand=None, source=None):
     ROOT.mkdir(exist_ok=True, mode=0o700)
     with (ROOT / ".registry-lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         path = ROOT / "accounts-v1.json"
         if init:
             require(write and not path.exists())
-            db = initialize(init == "migrate", brand, init == "quarantine")
+            db = initialize(init == "migrate", brand, init == "quarantine", source)
         else:
             db = json.loads(path.read_text())
         validate(db)
@@ -293,6 +331,21 @@ def environment(a):
     require(not base.is_symlink())
     env = {k: v for k, v in os.environ.items() if k in SHARED or (a.get("legacy") and k in LEGACY_ONLY)}
     env.update(a["integrations"])
+    if a.get("legacy"):
+        env["LEGACY_OWNER"] = aid
+        configured_id = os.getenv("ZOHO_MAIL_ACCOUNT_ID")
+        verified = (
+            configured_id and a["integrations"].get("ZOHO_MAIL_ACCOUNT_ID") == configured_id
+        ) or (not configured_id and a.get("legacy_source_verified"))
+        if (
+            a["provider"] == "zoho"
+            and verified
+            and all(
+                a["integrations"].get(k) and a["integrations"][k] == os.environ.get(k)
+                for k in ("ZOHO_CLIENT_ID", "ZOHO_REFRESH_TOKEN", "ZOHO_CLIENT_SECRET")
+            )
+        ):
+            env["LEGACY_ZOHO_BOUND"] = aid
     env.update({k: str(base / v) for k, v in FILES.items()})
     env.update(
         ACCOUNT_ID=aid,
@@ -315,6 +368,9 @@ def change(db, action, aid=None, raw=None):
         a = entries[aid]
         require(not a["enabled"] and set(raw) <= {"password", "integrations"})
         new = {**a, **raw}
+        if a.get("legacy"):
+            for k in ("FEISHU_APP_ID", "FEISHU_RECEIVE_ID", "FEISHU_RECEIVE_ID_TYPE"):
+                require(a["integrations"].get(k) == new["integrations"].get(k))
         for k in ("ZOHO_MAIL_ACCOUNT_ID", "ZOHO_REGION", "CAMPAIGNS_LISTKEY"):
             current = a["integrations"].get(k)
             require(not current or current == new["integrations"].get(k))
@@ -373,6 +429,7 @@ def prepare_cutover(a):
             # Refuse any gap: never guess whether messages are new or historical.
             require(previous == highest)
             state[json.dumps([a["account_id"], folder])] = {"uid": highest, "epoch": epoch}
+    atomic(base / "legacy-cutover.json", state)
     atomic(destination, state)
 
 
@@ -399,6 +456,7 @@ def cli():
         sp = sub.add_parser(cmd)
         if cmd == "migrate":
             sp.add_argument("--brand", choices=["hongxiu"])
+            sp.add_argument("--legacy-source", type=Path)
         if cmd in (
             "credentials",
             "test",
@@ -423,6 +481,7 @@ def cli():
         bool(init) or cmd in ("add", "credentials", "enable", "disable", "remove", "cutover"),
         init,
         getattr(args, "brand", None),
+        getattr(args, "legacy_source", None),
     ) as db:
         entries = db["accounts"]
         if init or cmd in ("list", "validate"):

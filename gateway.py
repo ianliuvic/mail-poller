@@ -33,10 +33,27 @@ class Local(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def route(path, data):
+LEGACY_API = {"/api/tracking/register", "/api/templates", "/api/templates/save", "/api/templates/delete"}
+
+
+def legacy_owner(entries):
+    owners = [
+        aid
+        for aid, a in entries.items()
+        if a.get("legacy") and a.get("enabled") and not a.get("removed")
+    ]
+    return owners[0] if len(owners) == 1 else None
+
+
+def route(path, data, legacy=None):
     if path == "/feishu/callback":
         event = json.loads(data)
-        return event["event"]["action"]["value"]["account_id"], path
+        value = event["event"]["action"]["value"]
+        if legacy and "account_id" not in value and "sig" not in value:
+            return legacy, path
+        return value["account_id"], path
+    if legacy and (path.startswith("/t/") or path.rstrip("/") in LEGACY_API):
+        return legacy, path
     parts = path.split("/", 3)
     if len(parts) != 4 or parts[1] != "a" or parts[3].startswith("/"):
         raise ValueError("missing account")
@@ -82,8 +99,15 @@ class Gateway(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(json.dumps({"challenge": payload["challenge"]}).encode())
                     return
-            aid, inner = route(url.path, data)
+            legacy = getattr(self.server, "legacy", None)
+            aid, inner = route(url.path, data, legacy)
             target = routes[aid]
+            if url.path.rstrip("/") in LEGACY_API or url.path.startswith("/t/"):
+                if aid != legacy:
+                    raise ValueError("unbound legacy request")
+                legacy_request = True
+            else:
+                legacy_request = False
             if url.query:
                 inner += "?" + url.query
             headers = {
@@ -102,6 +126,8 @@ class Gateway(BaseHTTPRequestHandler):
                 )
             }
             with Local(target, 90) as conn:
+                if legacy_request:
+                    headers["X-Legacy-Owner"] = aid
                 conn.request(self.command, inner, data, headers)
                 res = conn.getresponse()
                 self.send_response(res.status)
@@ -150,6 +176,7 @@ def run():
                     server.valid = True
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     desired, server.valid = {}, False
+                server.legacy = legacy_owner(desired)
                 for aid, (p, config, path) in list(children.items()):
                     if desired.get(aid) != config or p.poll() is not None:
                         server.routes = {i: v for i, v in server.routes.items() if i != aid}

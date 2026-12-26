@@ -121,7 +121,7 @@ def init_db() -> None:
         )
         # 兼容老库：新增列
         existing = {r[1] for r in conn.execute("PRAGMA table_info(tracking)")}
-        for col in ("subject", "sender", "source", "created_via", "thread_key", "parent_token", "manual_read_at", "last_human_open_at"):
+        for col in ("subject", "sender", "source", "created_via", "thread_key", "parent_token", "manual_read_at", "last_human_open_at", "legacy_owner"):
             if col not in existing:
                 conn.execute(f"ALTER TABLE tracking ADD COLUMN {col} TEXT")
 
@@ -241,7 +241,7 @@ def classify(ua: str, dest: str, email: str, ip: str, referer: str = "") -> dict
 # ---------------------------------------------------------------- recording
 
 
-def record(token: str, headers: dict, method: str, ip: str, query: dict) -> None:
+def record(token: str, headers: dict, method: str, ip: str, query: dict, *, legacy=False) -> None:
     """Store one pixel hit, with light de-duplication."""
     email = decode_token(token)
     ua = headers.get("user-agent", "")
@@ -254,7 +254,8 @@ def record(token: str, headers: dict, method: str, ip: str, query: dict) -> None
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
 
     with _connect() as conn:
-        if not conn.execute('SELECT 1 FROM tracking WHERE token = ?', (token,)).fetchone():
+        row = conn.execute('SELECT legacy_owner FROM tracking WHERE token = ?', (token,)).fetchone()
+        if not row or (legacy and row[0] != ACCOUNT_ID):
             return
         cur = conn.execute(
             """SELECT at, ua, ip, is_self, is_bot, is_proxy, client_type FROM tracking_events
@@ -461,6 +462,7 @@ def register(
     sender: str,
     source: str,
     parent: str = "",
+    *, legacy=False,
 ) -> bool:
     """Create or refresh a pixel record before any open happens.
 
@@ -477,15 +479,18 @@ def register(
     at = _now()
     with _connect() as conn:
         existed = conn.execute(
-            "SELECT 1 FROM tracking WHERE token = ?", (token,)
+            "SELECT legacy_owner,recipient FROM tracking WHERE token = ?", (token,)
         ).fetchone()
+        if existed and ((legacy and existed[0] != ACCOUNT_ID) or
+                        (existed[1] and existed[1].casefold() != email.casefold())):
+            return False
         thread = ""
         parent = (parent or "").strip()
         if parent:
             row = conn.execute(
-                "SELECT thread_key FROM tracking WHERE token = ?", (parent,)
+                "SELECT thread_key, legacy_owner FROM tracking WHERE token = ?", (parent,)
             ).fetchone()
-            if not row:
+            if not row or (legacy and row[1] != ACCOUNT_ID):
                 return False
             if row[0]:
                 thread = row[0]
@@ -516,6 +521,9 @@ def register(
                 parent or "",
             ),
         )
+
+        if legacy:
+            conn.execute('UPDATE tracking SET legacy_owner=? WHERE token=?',(ACCOUNT_ID,token))
 
     if not existed:
         try:
@@ -783,6 +791,14 @@ def handle(handler, method: str) -> bool:
     parsed = urllib.parse.urlparse(handler.path)
     path = parsed.path
     query = urllib.parse.parse_qs(parsed.query)
+    legacy = bool(ACCOUNT_ID and os.getenv('LEGACY_OWNER') == ACCOUNT_ID and
+                  handler.headers.get('x-legacy-owner') == ACCOUNT_ID)
+    if handler.headers.get('x-legacy-owner') and not legacy:
+        _send(handler, 403, b'{}', 'application/json')
+        return True
+    if query.get('account_id', [ACCOUNT_ID]) != [ACCOUNT_ID]:
+        _send(handler, 403, b'{}', 'application/json')
+        return True
 
     if path.startswith("/t/"):
         token = path[3:]
@@ -792,7 +808,7 @@ def handle(handler, method: str) -> bool:
             _send(handler, 404, b"not found", "text/plain")
             return True
         if method == "GET":
-            record(token.strip("/"), handler.headers, method, _client_ip(handler), query)
+            record(token.strip("/"), handler.headers, method, _client_ip(handler), query, legacy=legacy)
         _send(
             handler,
             200,
@@ -956,7 +972,7 @@ def handle(handler, method: str) -> bool:
         if method == "OPTIONS":
             _send(handler, 204, b"", "text/plain", cors)
             return True
-        if not (authorized(handler.headers, query) or _tracking_key_ok(handler.headers, query)):
+        if not ((not legacy and authorized(handler.headers, query)) or _tracking_key_ok(handler.headers, query)):
             _send(handler, 401, b'{"error":"unauthorized"}', "application/json", cors)
             return True
 
@@ -974,6 +990,9 @@ def handle(handler, method: str) -> bool:
                 _send(handler, 405, b'{"error":"method not allowed"}', "application/json", cors)
                 return True
             payload = _payload()
+            if not isinstance(payload,dict) or payload.get('account_id',ACCOUNT_ID) != ACCOUNT_ID:
+                _send(handler, 403, b'{}', 'application/json', cors)
+                return True
             result = save_template(payload.get("id", ""), payload.get("name", ""), payload.get("html", ""))
             _send(
                 handler,
@@ -989,6 +1008,9 @@ def handle(handler, method: str) -> bool:
                 _send(handler, 405, b'{"error":"method not allowed"}', "application/json", cors)
                 return True
             payload = _payload()
+            if not isinstance(payload,dict) or payload.get('account_id',ACCOUNT_ID) != ACCOUNT_ID:
+                _send(handler, 403, b'{}', 'application/json', cors)
+                return True
             ok = delete_template(payload.get("id", ""))
             _send(
                 handler,
@@ -1032,7 +1054,7 @@ def handle(handler, method: str) -> bool:
                 payload = json.loads(handler.rfile.read(length) or b"{}")
             except Exception:
                 payload = {}
-            if method != 'POST' or payload.get('account_id') != ACCOUNT_ID:
+            if not isinstance(payload,dict) or method != 'POST' or payload.get('account_id', ACCOUNT_ID if legacy else None) != ACCOUNT_ID:
                 _send(handler, 403, b'{}', 'application/json', cors)
                 return True
             ok = register(
@@ -1042,6 +1064,7 @@ def handle(handler, method: str) -> bool:
                 payload.get("sender", ""),
                 payload.get("source", ""),
                 payload.get("parent", ""),
+                legacy=legacy,
             )
             _send(
                 handler,
