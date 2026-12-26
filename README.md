@@ -1,5 +1,7 @@
 # mail-poller
 
+**多邮箱版请先看 [账号管理、离线迁移与回滚](ACCOUNTS.md)**。入口已改为 `python gateway.py`。以下历史文档中的 `/data/` 业务路径均指 `/data/accounts/<account_id>/`；`/tracking`、`/api/`、`/t/` 均须加 `/a/<account_id>` 前缀。旧环境变量仅在明确迁移时绑定，新增账号单独配置集成和品牌。缺少来源、授权或能力时对应操作不可用。
+
 轮询 IMAP 邮箱，把新邮件通知推到飞书（Lark）。纯 Python 标准库，无第三方依赖。
 
 ## 环境变量
@@ -72,9 +74,9 @@
 
 ## 飞书事件回调
 
-- 端点：`POST /feishu/callback`（也兼容 `GET /feishu/callback?challenge=...`）。
+- 端点：`POST /feishu/callback`。
 - 飞书要求卡片回调 **3 秒内响应**：耗时的动作（如 `add_contact` 调 Zoho）在后台线程执行，先秒回「正在处理」，结果以一条飞书消息（✅/❌）送达。
-- 用途：接收飞书卡片按钮点击（`card.action.trigger`），`value` 里带 `{action, email, name, from, subject}`。
+- 用途：接收飞书卡片按钮点击（`card.action.trigger`），`value` 里带 `{account_id, action, key, sig}`。邮箱地址从本账号缓存取得。
 - 按钮动作通过 `ACTION_HANDLERS` 注册表分发（`@register_action("xxx")`），便于扩展；当前内置：
   - `view_original`：把缓存的邮件正文（`/data/mail_cache.json`，截断 6000 字）作为消息发到飞书；
   - `add_contact`：把邮箱 + LLM 提取的姓名加入 CAM-03，并刷新本地联系人缓存；
@@ -87,11 +89,11 @@
 
 - 端点：`GET /t/<token>.gif` —— 返回 42 字节 1x1 透明 GIF，同时把这次命中写入 `/data/tracking.db`（SQLite，WAL）。
 - token = 收件人邮箱的 base64url（多收件人用逗号连接）。**不需要预注册**，第一次命中就建行。
-- 面板：`/tracking`（需要 `TRACKING_PAGE_TOKEN`，访问 `?token=...` 后写 Cookie）。
+- 面板：`/tracking`（需要 `TRACKING_PAGE_TOKEN`，通过 HTTPS 登录表单写入账号路径限定的 Cookie）。
 - 登记：`POST /api/tracking/register`（`X-Tracking-Key`，默认等于 `TRACKING_PAGE_TOKEN`）——
   浏览器插件在插入像素时调用，让**还没被打开**的邮件也能出现在面板里；不登记的话只有被打开后才出现。
-- 数据：`GET /api/tracking?token=...`，返回汇总 + 每个收件人的首开/最近/次数/客户端 + 事件明细。
-- 清理：`GET /api/tracking/purge?token=...&target=<邮箱或token>`，删除测试记录。
+- 数据：`GET /api/tracking`，使用登录 Cookie，返回汇总及事件明细。
+- 清理：`/api/tracking/purge?target=<邮箱或token>`，需登录。
 - 模板：`GET /api/templates`、`POST /api/templates/save`、`POST /api/templates/delete`。
   看板「模板」Tab 和 Chrome 插件共用；支持看板 Cookie，或 `X-Tracking-Key`（默认等于 `TRACKING_PAGE_TOKEN`）。
 

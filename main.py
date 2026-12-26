@@ -33,10 +33,9 @@ import time
 import urllib.parse
 import urllib.request
 from email.header import decode_header, make_header
-from email.message import EmailMessage
 from email.parser import BytesHeaderParser
-from email.utils import getaddresses, format_datetime, make_msgid, parsedate_to_datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from email.utils import getaddresses, parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
 
 import mailai
@@ -47,12 +46,34 @@ import followups
 import whatsapp
 import inquiry
 import notify_ledger
+import providers
+import socketserver
+import fcntl
+import hmac
 
 FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
 RECEIVE_ID = os.environ.get("FEISHU_RECEIVE_ID", "")
 RECEIVE_ID_TYPE = os.environ.get("FEISHU_RECEIVE_ID_TYPE", "chat_id")
 MAILBOXES = json.loads(os.environ.get("MAILBOXES_JSON", "[]"))
+ACCOUNT_ID = os.environ.get('ACCOUNT_ID')
+ADAPTER = None
+if ACCOUNT_ID:
+    (ACCOUNT,) = MAILBOXES
+    if ACCOUNT.get('account_id') != ACCOUNT_ID:
+        raise ValueError('wrong mailbox')
+    ADAPTER = providers.provider(ACCOUNT)
+
+
+def scoped(mb):
+    if not ADAPTER or mb != ADAPTER.account or mb['account_id'] != ACCOUNT_ID:
+        raise PermissionError('wrong mailbox')
+    return ADAPTER
+
+
+def capable(name):
+    return bool(ADAPTER and name in ADAPTER.capabilities)
+
 CONTACTS = json.loads(os.environ.get("CONTACTS_JSON", "[]"))
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL_SECONDS", "300"))
 IMAP_TIMEOUT = int(os.environ.get("IMAP_TIMEOUT_SECONDS", "60"))
@@ -82,7 +103,8 @@ _poll_health = {
 
 
 def log(*a):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), ACCOUNT_ID,
+          *(type(x).__name__ if isinstance(x, Exception) else x for x in a), flush=True)
 
 
 def poll_progress(stage, error=None):
@@ -97,7 +119,7 @@ def poll_progress(stage, error=None):
             _poll_health["last_cycle_completed_at"] = now
             _poll_health["last_error"] = ""
         if error is not None:
-            _poll_health["last_error"] = str(error)[:500]
+            _poll_health["last_error"] = type(error).__name__
 
 
 def poll_health_snapshot(now=None):
@@ -137,6 +159,7 @@ def feishu_token():
 
 
 def feishu_send(text):
+    text = f'[{ACCOUNT_ID}] {text}'
     if not (FEISHU_APP_ID and FEISHU_APP_SECRET and RECEIVE_ID):
         log("feishu not configured, skip send")
         return None
@@ -157,6 +180,7 @@ def feishu_send(text):
 
 def feishu_post_card(card):
     """Send an interactive card (msg_type=interactive) to the configured receive id."""
+    card['header']['title']['content'] = f"[{ACCOUNT_ID}] " + card['header']['title']['content']
     if not (FEISHU_APP_ID and FEISHU_APP_SECRET and RECEIVE_ID):
         log("feishu not configured, skip send")
         return None
@@ -201,21 +225,22 @@ def feishu_send_card(folder_label, label, from_, subject, summary, date, email, 
             "tag": "button",
             "text": {"tag": "plain_text", "content": "📄 查看原文"},
             "type": "default",
-            "value": {"action": "view_original", "key": key},
+            "value": action_value('view_original', key),
         },
     ]
-    if show_buttons:
+    if show_buttons and capable('reply'):
         actions.append({
             "tag": "button",
             "text": {"tag": "plain_text", "content": "✍️ 自动回复"},
             "type": "default",
-            "value": {"action": "draft_reply", "key": key},
+            "value": action_value('draft_reply', key),
         })
+    if show_buttons and capable('contacts'):
         actions.append({
             "tag": "button",
             "text": {"tag": "plain_text", "content": "➕ 加入 CAM-03"},
             "type": "primary",
-            "value": {"action": "add_contact", "email": email, "name": name, "from": from_, "subject": subject},
+            "value": action_value('add_contact', key),
         })
     elements = [
         {
@@ -249,16 +274,16 @@ def feishu_send_inquiry_card_v2(folder_label, label, from_, subject, summary, da
     columns = [
         {"tag": "column", "width": "auto", "vertical_align": "top", "elements": [
             {"tag": "button", "text": {"tag": "plain_text", "content": "📄 查看原文"}, "type": "default",
-             "value": {"action": "view_original", "key": key}}]},
+             "value": action_value('view_original', key)}]},
     ]
-    if show_draft:
+    if show_draft and capable('reply'):
         columns.append({"tag": "column", "width": "auto", "vertical_align": "top", "elements": [
             {"tag": "button", "text": {"tag": "plain_text", "content": "✍️ 自动回复"}, "type": "default",
-             "value": {"action": "draft_reply", "key": key}}]})
-    if show_contact:
+             "value": action_value('draft_reply', key)}]})
+    if show_contact and capable('contacts'):
         columns.append({"tag": "column", "width": "auto", "vertical_align": "top", "elements": [
             {"tag": "button", "text": {"tag": "plain_text", "content": "➕ 加入 CAM-03"}, "type": "primary",
-             "value": {"action": "add_contact", "email": email, "name": name, "from": from_, "subject": subject}}]})
+             "value": action_value('add_contact', key)}]})
     card = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True},
@@ -278,11 +303,13 @@ def feishu_send_inquiry_card_v2(folder_label, label, from_, subject, summary, da
                      "placeholder": {"tag": "plain_text", "content": "例如：强调交期优势；报价区间 8-10 USD；附面料样卡"}},
                     {"tag": "button", "name": "submit_guide", "text": {"tag": "plain_text", "content": "✍️ 生成指导型回复"},
                      "type": "primary", "action_type": "form_submit",
-                     "value": {"action": "guided_reply", "key": key}},
+                     "value": action_value('guided_reply', key)},
                 ]},
             ],
         },
     }
+    if not capable('reply'):
+        del card['body']['elements'][-2:]
     return feishu_post_card(card)
 
 
@@ -292,7 +319,7 @@ def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as fh:
             return json.load(fh)
-    except Exception:
+    except FileNotFoundError:
         return {}
 
 
@@ -330,6 +357,7 @@ def cache_mail(key, from_, subject, date, folder, body, attachments=None, max_en
     """Cache an email's body so the 'view original' button can retrieve it later."""
     cache = load_mail_cache()
     cache[key] = {
+        'account_id': ACCOUNT_ID,
         "from": from_,
         "subject": subject,
         "date": date,
@@ -385,53 +413,24 @@ def imap_utf7_decode(s):
 
 
 def poll_mailbox(mb):
-    host = mb["host"]
-    user = mb["user"]
-    pwd = mb["password"]
-    port = int(mb.get("port", 993))
-    name = mb.get("name", user)
-    folders = mb.get("folders") or [mb.get("folder", "INBOX")]
-
+    adapter = scoped(mb)
+    name = adapter.id
     state = load_state()
-    # migrate legacy single-key state (pre-folder support) to per-folder INBOX key
-    migrated = False
-    if name in state:
-        state.setdefault(f"{name}::INBOX", state.pop(name))
-        migrated = True
-
     poll_progress(f"inbox-connect:{name}")
-    M = imaplib_connect(host, port, user, pwd)
-    found = []
-    updated = False
-    try:
-        for folder in folders:
+    with adapter.session() as M:
+        for folder in mb['folders']:
             poll_progress(f"inbox-select:{name}:{folder}")
-            try:
-                M.select(folder)
-            except Exception as e:
-                log(f"select failed [{name}/{folder}]:", e)
+            epoch = providers.select(M, folder)
+            key = json.dumps([name, folder])
+            cursor = state.get(key, {})
+            if cursor.get('epoch') != epoch:
+                # No safe mapping across epochs. Baseline without live side effects.
+                state[key] = {'epoch':epoch, 'uid':max(providers.search(M, 0), default=0)}
+                save_state(state)
                 continue
-            key = f"{name}::{folder}"
-            if key in state:
-                last_uid = int(state[key])
-            else:
-                # First time this folder is seen: start from its current highest UID,
-                # so existing mail is NOT re-processed. To backfill later, delete this
-                # folder's key from the state file and redeploy/restart.
-                typ0, data0 = M.uid("search", None, "ALL")
-                existing = [int(x) for x in data0[0].split()] if data0 and data0[0] else []
-                last_uid = max(existing) if existing else 0
-                state[key] = last_uid
-                updated = True
-            typ, data = M.uid("search", None, f"UID {last_uid + 1}:*")
-            uids = [int(x) for x in data[0].split()] if data and data[0] else []
-
-            for uid in uids:
+            for uid in providers.search(M, cursor['uid']):
                 poll_progress(f"inbox-fetch:{name}:{folder}:{uid}")
-                typ2, msgdata = M.uid("fetch", str(uid), "(RFC822)")
-                if not msgdata or not msgdata[0]:
-                    continue
-                raw = msgdata[0][1]
+                raw = providers.fetch(M, uid)
                 msg = email.message_from_bytes(raw)
                 from_ = decode_mime(msg.get("From"))
                 subject = decode_mime(msg.get("Subject"))
@@ -443,7 +442,9 @@ def poll_mailbox(mb):
                     date_str = parsedate_to_datetime(msg.get("Date")).strftime("%Y-%m-%d %H:%M")
                 except Exception:
                     pass
-                found.append({
+                yield {
+                    'account_id': name, 'key':adapter.key(folder, epoch, uid),
+                    'uidvalidity':epoch, 'message_id':msg.get('Message-ID', ''),
                     "uid": uid,
                     "folder": folder,
                     "from": from_,
@@ -454,28 +455,13 @@ def poll_mailbox(mb):
                     "date": date_str,
                     "in_reply_to": msg.get("In-Reply-To") or "",
                     "references": msg.get("References") or "",
-                })
-            if uids:
-                state[key] = max(uids)
-                updated = True
-    finally:
-        try:
-            M.logout()
-        except Exception as e:
-            log(f"logout failed [{name}]:", e)
-
-    if updated or migrated:
-        save_state(state)
-    return found
+                }
+                cursor['uid'] = uid
+                save_state(state)
 
 
 def imaplib_connect(host, port, user, pwd):
-    import imaplib
-    M = imaplib.IMAP4_SSL(host, port, timeout=IMAP_TIMEOUT)
-    if getattr(M, "sock", None) is not None:
-        M.sock.settimeout(IMAP_TIMEOUT)
-    M.login(user, pwd)
-    return M
+    return providers.connect(host, port, user, pwd, IMAP_TIMEOUT)
 
 
 # ---------- Sent set (outgoing Message-IDs + recipients) ----------
@@ -493,11 +479,13 @@ def _extract_addrs(header_value):
         return []
 
 
-def load_sent_set():
+def load_sent_set(source):
     """Return (set_data, last_uid). last_uid is None if not initialized yet."""
     try:
         with open(SENT_SET_FILE, "r", encoding="utf-8") as fh:
             d = json.load(fh)
+        if d.get('source') != source:
+            return {'message_ids':set(), 'recipient_emails':set()}, None
         return (
             {
                 "message_ids": set(d.get("message_ids", [])),
@@ -509,11 +497,12 @@ def load_sent_set():
         return {"message_ids": set(), "recipient_emails": set()}, None
 
 
-def save_sent_set(sent, last_uid):
+def save_sent_set(sent, last_uid, source):
     d = os.path.dirname(SENT_SET_FILE)
     if d:
         os.makedirs(d, exist_ok=True)
     payload = {
+        'source':source,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "count": len(sent["message_ids"]),
         "recipient_count": len(sent["recipient_emails"]),
@@ -533,42 +522,21 @@ def collect_sent(mb):
     First run does a full backfill (builds the initial Message-ID + recipient set);
     later runs only fetch new UIDs. Returns a stats dict, or None if no sent_folder.
     """
+    adapter = scoped(mb)
     sent_folder = mb.get("sent_folder")
     if not sent_folder:
         return None
-    host = mb["host"]
-    user = mb["user"]
-    pwd = mb["password"]
-    port = int(mb.get("port", 993))
-    name = mb.get("name", user)
-
-    sent, last_uid = load_sent_set()
-    M = imaplib_connect(host, port, user, pwd)
-    try:
-        try:
-            M.select(sent_folder)
-        except Exception as e:
-            log(f"sent select failed [{name}/{sent_folder}]:", e)
-            return None
-        if last_uid is None:
-            typ, data = M.uid("search", None, "ALL")
-        else:
-            typ, data = M.uid("search", None, f"UID {last_uid + 1}:*")
-        uids = [int(x) for x in data[0].split()] if data and data[0] else []
+    name = adapter.id
+    with adapter.session() as M:
+        source = [name, sent_folder, providers.select(M, sent_folder)]
+        sent, last_uid = load_sent_set(source)
+        uids = providers.search(M, last_uid or 0)
         added = 0
         header_parser = BytesHeaderParser()
         for uid in uids:
             poll_progress(f"sent-fetch:{name}:{uid}")
             # only need Message-ID + To/Cc headers, so fetch headers (not full body/attachments)
-            typ2, msgdata = M.uid("fetch", str(uid), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID TO CC)])")
-            if not msgdata or not msgdata[0]:
-                continue
-            header_bytes = b""
-            for part in msgdata:
-                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
-                    header_bytes += part[1]
-            if not header_bytes:
-                continue
+            header_bytes = providers.fetch(M, uid, 'BODY.PEEK[HEADER.FIELDS (MESSAGE-ID TO CC)]')
             msg = header_parser.parsebytes(header_bytes)
             mid = _norm_mid(msg.get("Message-ID"))
             if mid:
@@ -581,15 +549,14 @@ def collect_sent(mb):
             last_uid = max(uids)
         elif last_uid is None:
             last_uid = 0
-        save_sent_set(sent, last_uid)
+        save_sent_set(sent, last_uid, source)
         return {
+            'index':sent,
             "added": added,
             "message_ids": len(sent["message_ids"]),
             "recipients": len(sent["recipient_emails"]),
             "last_uid": last_uid,
         }
-    finally:
-        M.logout()
 
 
 # ---------- decision pipeline ----------
@@ -628,6 +595,9 @@ def load_contacts_emails():
     try:
         with open(zoho_contacts.CACHE_FILE, "r", encoding="utf-8") as fh:
             d = json.load(fh)
+        if not ADAPTER or (d.get('account_id') != ACCOUNT_ID and not (
+                ADAPTER.account.get('legacy') and 'account_id' not in d)):
+            return set()
         return {c.get("email", "").lower() for c in d.get("contacts", []) if c.get("email")}
     except Exception:
         return set()
@@ -639,6 +609,9 @@ def process_mail(item, contacts_emails, sent_mids, sent_recipients):
     `buttons` is True only for an explicit stranger inquiry (useful verdict) —
     those are the emails where the "加入 CAM-03" button should appear.
     """
+    if not ACCOUNT_ID or item['account_id'] != ACCOUNT_ID:
+        raise PermissionError('wrong mailbox')
+    ADAPTER.parse(item['key'])
     from_ = item["from"]
     subject = item["subject"]
     clean = mailai.strip_quotes(item["body"])
@@ -658,6 +631,9 @@ def process_mail(item, contacts_emails, sent_mids, sent_recipients):
         for m in _extract_message_ids(in_reply_to) + _extract_message_ids(references)
     )
     reply_to_me = is_reply and (refs_my_mid or (from_addr and from_addr in sent_recipients))
+    if not capable('analysis'):
+        return {'should': True, 'label':'客户' if is_contact else ('回复' if reply_to_me else '新邮件'),
+                'summary':'未启用分析', 'name':_extract_name(from_), 'buttons':False}
 
     # Empty stranger messages have no actionable customer intent. Known contacts and
     # genuine replies remain eligible because short/empty replies can still matter.
@@ -717,17 +693,17 @@ def poll_once():
         poll_progress("not-configured")
         return
     poll_progress("cycle-start")
-    contacts_emails = load_contacts_emails()
-    sent, _ = load_sent_set()
-    sent_mids = sent["message_ids"]
-    sent_recipients = sent["recipient_emails"]
+    contacts_emails = load_contacts_emails() if capable('contacts') else set()
     for mb in MAILBOXES:
-        name = mb.get("name", mb.get("user", "?"))
+        name = scoped(mb).id
+        sent_mids, sent_recipients = set(), set()
         poll_progress(f"mailbox-start:{name}")
         try:
             poll_progress(f"sent-connect:{name}")
             stats = collect_sent(mb)
             if stats:
+                sent_mids = stats['index']['message_ids']
+                sent_recipients = stats['index']['recipient_emails']
                 log(f"sent sync [{name}]: +{stats['added']} new | {stats['message_ids']} msg-ids | {stats['recipients']} recipients | last_uid={stats['last_uid']}")
         except Exception as e:
             log(f"sent collect failed [{name}]:", e)
@@ -739,7 +715,7 @@ def poll_once():
                 subject = item["subject"]
                 folder_label = _folder_display(item.get("folder", ""))
                 r = process_mail(item, contacts_emails, sent_mids, sent_recipients)
-                log(f"mail [{name}/{folder_label}] from={from_} label={r['label']} notify={r['should']} buttons={r['buttons']}")
+                log(f"mail [{name}/{folder_label}] label={r['label']} notify={r['should']}")
                 email = _extract_email(from_)
                 log_stats({
                     "type": "mail", "folder": folder_label, "from": from_, "email": email,
@@ -750,13 +726,12 @@ def poll_once():
                     continue
                 # A deploy can overlap two pollers. Claim the message in the shared
                 # ledger so only one of them notifies Feishu for this UID.
-                notify_key = f"{name}::{item.get('folder', '')}::{item.get('uid', '')}"
+                notify_key = item['key']
                 if not notify_ledger.claim(notify_key):
                     log(f"skip duplicate notification: {notify_key}")
                     poll_progress(f"mail-complete:{name}:{item.get('uid', '')}")
                     continue
-                log(f"notify card: [{r['label']}] {from_} | {subject}")
-                key = f"{item.get('folder', '')}::{item.get('uid', '')}"
+                key = notify_key
                 try:
                     cache_mail(key, from_, subject, item.get("date", ""), folder_label, item.get("body", ""), item.get("attachments", []))
                 except Exception as e:
@@ -766,7 +741,7 @@ def poll_once():
                 if r["label"] == "泳装相关":
                     try:
                         forwarded = inquiry.notify_if_new_inquiry(
-                            mailbox=mb.get("user") or name,
+                            mailbox=name,
                             folder=folder_label,
                             from_=from_,
                             email=email,
@@ -795,6 +770,7 @@ def poll_once():
         except Exception as e:
             log(f"poll failed [{name}]:", e)
             poll_progress(f"inbox-error:{name}", e)
+            return
     poll_progress("cycle-complete")
 
 
@@ -824,11 +800,11 @@ def poll_watchdog_loop():
 
 def contacts_sync_loop():
     """Pull the CAM-03 contact list once at startup, then daily at 00:00 (local)."""
-    if not zoho_contacts.is_configured():
+    if not capable('contacts') or not zoho_contacts.is_configured():
         log("zoho contacts sync: not configured, skip")
         return
     try:
-        payload = zoho_contacts.sync_contacts()
+        payload = zoho_contacts.sync_contacts(ADAPTER)
         log(f"zoho contacts sync: cached {payload['count']} contacts -> {zoho_contacts.CACHE_FILE}")
     except Exception as e:
         log("zoho contacts sync failed:", e)
@@ -837,7 +813,7 @@ def contacts_sync_loop():
             delay = zoho_contacts.seconds_until_next_midnight(CONTACTS_SYNC_TZ)
             log(f"zoho contacts sync: next run in {int(delay)}s (daily 00:00 {CONTACTS_SYNC_TZ})")
             time.sleep(delay)
-            payload = zoho_contacts.sync_contacts()
+            payload = zoho_contacts.sync_contacts(ADAPTER)
             log(f"zoho contacts sync: cached {payload['count']} contacts -> {zoho_contacts.CACHE_FILE}")
         except Exception as e:
             log("zoho contacts sync error:", e)
@@ -853,6 +829,7 @@ def log_stats(event):
     """Append one event (mail or action) to the JSONL stats file."""
     try:
         event = dict(event)
+        event['account_id'] = ACCOUNT_ID
         event.setdefault("ts", time.strftime("%Y-%m-%d %H:%M:%S"))
         with _stats_lock:
             d = os.path.dirname(MAIL_STATS_FILE)
@@ -916,7 +893,8 @@ def _load_stats_window(since_ts):
                     continue
                 if since_ts and rec.get("ts", "") < since_ts:
                     continue
-                records.append(rec)
+                if rec.get('account_id') == ACCOUNT_ID or (not rec.get('account_id') and ADAPTER and ADAPTER.account.get('legacy')):
+                    records.append(rec)
     except Exception:
         pass
     return records
@@ -975,7 +953,7 @@ def generate_weekly_report():
         for r in records if r.get("type") == "mail" and r.get("notify")
     ]
     insights = "（本周数据较少，暂不生成洞察）"
-    if insight_lines:
+    if insight_lines and capable('analysis'):
         try:
             insights = mailai.weekly_insights("\n".join(insight_lines[-200:]))
         except Exception as e:
@@ -991,7 +969,7 @@ def generate_weekly_report():
             {"tag": "div", "text": {"tag": "lark_md", "content": f"**询盘话题：** {topics}\n**Top 发件人：** {senders}"}},
             {"tag": "div", "text": {"tag": "lark_md", "content": f"**按钮操作：** {actions}"}},
             {"tag": "note", "elements": [{"tag": "lark_md", "content": f"**AI 洞察**\n{insights}"}]},
-            {"tag": "note", "elements": [{"tag": "plain_text", "content": f"区间：{date_range}（Asia/Shanghai）；明细已归档 /data/reports/"}]},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": f"区间：{date_range}（Asia/Shanghai）；明细已按账号归档"}]},
         ],
     }
     try:
@@ -1182,7 +1160,7 @@ def validate_knowledge_dir():
 def validate_rag_config():
     if not hongxiu_rag.is_configured():
         raise RuntimeError("Hongxiu RAG is not configured (HONGXIU_RAG_TOKEN is missing)")
-    log(f"hongxiu rag ready: {hongxiu_rag.RAG_URL}")
+    log('hongxiu rag ready')
 
 
 def select_knowledge_categories(text):
@@ -1227,6 +1205,29 @@ def load_sample_reply(categories):
 ACTION_HANDLERS = {}
 
 
+def action_value(action, key):
+    raw = json.dumps([ACCOUNT_ID,action,key]).encode()
+    sig = hmac.digest(FEISHU_VERIFICATION_TOKEN.encode(), raw, 'sha256').hex()
+    return {'account_id':ACCOUNT_ID, 'action':action, 'key':key, 'sig':sig}
+
+
+def authorized_action(value):
+    try:
+        action, key = value['action'], value['key']
+        if not FEISHU_VERIFICATION_TOKEN or not ADAPTER or value['account_id'] != ACCOUNT_ID:
+            return False
+        if not hmac.compare_digest(value['sig'], action_value(action,key)['sig']):
+            return False
+        folder, epoch, uid = ADAPTER.parse(key)
+        state = load_state().get(json.dumps([ACCOUNT_ID,folder]), {})
+        if state.get('epoch') != epoch or load_mail_cache().get(key,{}).get('account_id') != ACCOUNT_ID:
+            return False
+        return capable({'view_original':'read','draft_reply':'reply','guided_reply':'reply',
+                        'save_draft':'draft','add_contact':'contacts'}[action])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def register_action(name):
     def decorator(fn):
         ACTION_HANDLERS[name] = fn
@@ -1236,7 +1237,7 @@ def register_action(name):
 
 def _refresh_contacts_cache():
     try:
-        payload = zoho_contacts.sync_contacts()
+        payload = zoho_contacts.sync_contacts(ADAPTER)
         log(f"contacts cache refreshed: {payload['count']} contacts")
     except Exception as e:
         log("contacts cache refresh failed:", e)
@@ -1245,8 +1246,7 @@ def _refresh_contacts_cache():
 def _do_add_contact(email, name):
     """Run in a background thread: add to CAM-03, then report the result via Feishu."""
     try:
-        resp = zoho_contacts.subscribe_contact(email, name)
-        log(f"add_contact: {email} name={name!r} -> {resp.get('message', resp)}")
+        resp = zoho_contacts.subscribe_contact(ADAPTER, email, name)
         ok = str(resp.get("code", "")) == "0"
         if ok:
             log_stats({"type": "action", "action": "add_contact", "email": email})
@@ -1255,12 +1255,12 @@ def _do_add_contact(email, name):
         if name:
             text += f"（{name}）"
         if not ok:
-            text += f"\n原因：{resp.get('message', '未知错误')}"
+            text += "\n请核对账号和列表配置"
         feishu_send(text)
     except Exception as e:
         log("add_contact failed:", e)
         try:
-            feishu_send(f"❌ 加入 CAM-03 失败：{e}")
+            feishu_send("❌ 加入 CAM-03 失败，请检查账号配置")
         except Exception as e2:
             log("feishu send failed:", e2)
 
@@ -1272,8 +1272,9 @@ def action_add_contact(value):
     Feishu requires the card callback to respond within 3s, so the actual work
     runs in a thread and the result is delivered as a follow-up Feishu message.
     """
-    email = (value.get("email") or "").strip().lower()
-    name = (value.get("name") or "").strip() or _extract_name(value.get("from", ""))
+    sender = load_mail_cache()[value['key']]['from']
+    email = _extract_email(sender)
+    name = _extract_name(sender)
     if not email or "@" not in email:
         return {"toast": {"type": "error", "content": "缺少有效邮箱"}}
     threading.Thread(target=_do_add_contact, args=(email, name), daemon=True).start()
@@ -1328,11 +1329,11 @@ def _do_draft_reply(key, guide=""):
             log(f"hongxiu rag reply context: {len(knowledge)} chars, {len(sources)} source(s)")
         except Exception as e:
             log("hongxiu rag reply lookup failed:", e)
-            feishu_send(f"❌ Hongxiu RAG 检索失败，未生成草稿：{str(e)[:180]}")
+            feishu_send("❌ Hongxiu RAG 检索失败，未生成草稿")
             return
         draft, err = mailai.draft_reply(from_, subject, body, knowledge, sample, voice, rules, guide)
         if err or not draft:
-            feishu_send(f"❌ 草稿生成失败：{err or '空结果'}")
+            feishu_send("❌ 草稿生成失败")
             return
         # persist the draft so "save to Zoho draft" can reuse the exact reviewed text
         try:
@@ -1351,20 +1352,22 @@ def _do_draft_reply(key, guide=""):
                 {"tag": "hr"},
                 {"tag": "action", "actions": [
                     {"tag": "button", "text": {"tag": "plain_text", "content": "📥 存入 Zoho 草稿"},
-                     "type": "primary", "value": {"action": "save_draft", "key": key}},
+                     "type": "primary", "value": action_value('save_draft', key)},
                 ]},
                 {"tag": "note", "elements": [{"tag": "plain_text", "content": "⚠️ 未发送；存入草稿后可到 Zoho Mail 草稿箱编辑再发送"}]},
             ],
         }
+        if not capable('draft'):
+            del card['elements'][1:]
         try:
             feishu_post_card(card)
-            log(f"draft card sent: {len(draft)} chars, for {from_}" + (" (guided)" if guided else ""))
+            log(f"draft card sent: {len(draft)} chars" + (" (guided)" if guided else ""))
         except Exception as e:
             log("draft card send failed:", e)
     except Exception as e:
         log("draft_reply failed:", e)
         try:
-            feishu_send(f"❌ 草稿生成失败：{e}")
+            feishu_send("❌ 草稿生成失败")
         except Exception:
             pass
 
@@ -1397,10 +1400,7 @@ def action_guided_reply(value):
 
 # ---------- save draft to Zoho (never send) ----------
 
-DRAFTS_FOLDER = "&g0l6P3ux-"  # Zoho CN Drafts (modified UTF-7 of 草稿)
-REPLY_FROM_NAME = "Ian at Hongxiu"
-REPLY_FROM_ADDR = "ian@wearhongxiu.com"
-ZOHO_MAIL_ACCOUNT_ID = os.environ.get("ZOHO_MAIL_ACCOUNT_ID", "1486660000000002002")
+REPLY_FROM_ADDR = ADAPTER.account['user'] if ADAPTER else ''
 
 
 def _draft_content_html(content):
@@ -1425,9 +1425,10 @@ def _zoho_mail_save_draft(from_addr, to_addr, subject, content, in_reply_to="", 
     inReplyTo/refHeader make Zoho treat the draft as a reply to the original message,
     so it threads correctly when sent (equivalent to web-UI reply -> save draft).
     """
+    if not capable('draft') or from_addr != REPLY_FROM_ADDR:
+        raise PermissionError('draft disabled')
     token = zoho_contacts._access_token()
-    base = "https://mail.zoho.com.cn/api" if zoho_contacts.ZOHO_REGION == "cn" else "https://mail.zoho.com/api"
-    url = f"{base}/accounts/{ZOHO_MAIL_ACCOUNT_ID}/messages"
+    url = ADAPTER.verify_draft(from_addr, token)
     payload = {
         "mode": "draft",
         "fromAddress": from_addr,
@@ -1449,33 +1450,6 @@ def _zoho_mail_save_draft(from_addr, to_addr, subject, content, in_reply_to="", 
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _parse_mail_key(key):
-    if "::" not in key:
-        return None, None
-    folder, _, uid = key.partition("::")
-    return folder, uid
-
-
-def _fetch_original_by_key(folder, uid):
-    """Fetch the original message (RFC822) from folder+uid on the first configured mailbox."""
-    if not MAILBOXES:
-        return None
-    mb = MAILBOXES[0]
-    M = imaplib_connect(mb["host"], int(mb.get("port", 993)), mb["user"], mb["password"])
-    try:
-        try:
-            M.select(folder)
-        except Exception as e:
-            log(f"save_draft: select {folder} failed:", e)
-            return None
-        typ, data = M.uid("fetch", str(uid), "(RFC822)")
-        if not data or not data[0]:
-            return None
-        return email.message_from_bytes(data[0][1])
-    finally:
-        M.logout()
-
-
 def _quote_original(msg):
     body, _ = mailai.extract_body(msg)
     body = (body or "").strip()[:12000]
@@ -1487,8 +1461,7 @@ def _quote_original(msg):
 def _do_save_draft(key):
     """Background: save the reviewed reply as a threaded draft via the Zoho Mail API."""
     try:
-        folder, uid = _parse_mail_key(key)
-        if not folder or not uid:
+        if not capable('draft'):
             feishu_send("❌ 存入草稿失败：无效的邮件标识")
             return
         entry = load_mail_cache().get(key)
@@ -1496,7 +1469,7 @@ def _do_save_draft(key):
         if not draft:
             feishu_send("❌ 找不到草稿内容（请先点「✍️ 自动回复」生成）")
             return
-        msg = _fetch_original_by_key(folder, uid)
+        msg = ADAPTER.original(key)
         if msg is None:
             feishu_send("❌ 无法读取原始邮件")
             return
@@ -1507,7 +1480,9 @@ def _do_save_draft(key):
         refs = (msg.get("References") or "").strip()
         date = msg.get("Date") or ""
 
-        to_value = from_ if from_ else REPLY_FROM_ADDR
+        to_value = _extract_email(from_)
+        if not to_value:
+            raise ValueError('no reply address')
         reply_subject = subject or ""
         if not re.match(r"^\s*(re|回复)\s*[:：]", reply_subject, re.I):
             reply_subject = f"Re: {reply_subject}"
@@ -1521,7 +1496,9 @@ def _do_save_draft(key):
             REPLY_FROM_ADDR, to_value, reply_subject, content,
             in_reply_to=msg_id, ref_header=ref_header,
         )
-        log(f"draft saved via Zoho API: {to_value} | {reply_subject} | inReplyTo={bool(msg_id)} | resp={json.dumps(resp, ensure_ascii=False)[:160]}")
+        if str(resp.get('status',{}).get('code')) not in ('200','201'):
+            raise ValueError('provider rejected draft')
+        log('draft saved via Zoho API')
         feishu_send(
             f"✅ 已存入 Zoho 草稿箱（作为原邮件回复）\n致：{to_value}\n主题：{reply_subject}\n"
             "（草稿未发送；可在 Zoho Mail 草稿箱编辑后发送）"
@@ -1529,7 +1506,7 @@ def _do_save_draft(key):
     except Exception as e:
         log("save_draft failed:", e)
         try:
-            feishu_send(f"❌ 存入草稿失败：{e}")
+            feishu_send("❌ 存入草稿失败，请核对账号身份及权限")
         except Exception:
             pass
 
@@ -1559,7 +1536,7 @@ def handle_feishu_callback(body_bytes):
 
     header = body.get("header") or {}
     token = header.get("token") or body.get("token") or ""
-    if FEISHU_VERIFICATION_TOKEN and token and token != FEISHU_VERIFICATION_TOKEN:
+    if not FEISHU_VERIFICATION_TOKEN or not isinstance(token, str) or not hmac.compare_digest(token.encode(), FEISHU_VERIFICATION_TOKEN.encode()):
         log("feishu callback: token mismatch, ignoring")
         return {"code": 1, "msg": "invalid token"}
 
@@ -1570,6 +1547,8 @@ def handle_feishu_callback(body_bytes):
         value = action.get("value") or {}
         if not isinstance(value, dict):
             value = {"raw": value}
+        if not authorized_action(value):
+            return {'toast':{'type':'error','content':'账号或邮件标识无效、已过期或操作未授权'}}
         form_value = action.get("form_value") or {}
         if isinstance(form_value, dict):
             value["form_value"] = form_value  # expose form inputs to handlers
@@ -1581,6 +1560,9 @@ def handle_feishu_callback(body_bytes):
         }, ensure_ascii=False))
         handler = ACTION_HANDLERS.get(value.get("action", ""))
         if handler:
+            if value['action'] in ('add_contact','save_draft'):
+                if not notify_ledger.claim(json.dumps([ACCOUNT_ID,'callback',value['sig']])):
+                    return {'toast':{'type':'warning','content':'已受理，请勿重复提交'}}
             return handler(value)
         return {"toast": {"type": "warning", "content": "未知操作"}}
     log("feishu callback event:", event_type)
@@ -1605,7 +1587,7 @@ class Health(BaseHTTPRequestHandler):
         if urllib.parse.urlparse(self.path).path.rstrip("/") in ("", "/health"):
             snapshot = poll_health_snapshot()
             data = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
-            self.send_response(503 if snapshot["status"] == "stale" else 200)
+            self.send_response(503 if snapshot["status"] == "stale" or snapshot['stage'].startswith('inbox-error:') else 200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -1651,12 +1633,20 @@ class Health(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if not ADAPTER or not os.getenv('WORKER_SOCKET'):
+        raise SystemExit('Start gateway.py to enforce account isolation')
+    lock = open(os.path.join(os.path.dirname(STATE_FILE), '.poller.lock'), 'a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     log(
         f"mail-poller starting: {len(MAILBOXES)} mailbox(es), interval={POLL_INTERVAL}s, "
         f"imap_timeout={IMAP_TIMEOUT}s, stale_after={POLL_STALE_SECONDS}s, port={PORT}"
     )
-    validate_knowledge_dir()
-    validate_rag_config()
+    if capable('reply'):
+        try:
+            validate_knowledge_dir()
+            validate_rag_config()
+        except RuntimeError:
+            ADAPTER.capabilities.discard('reply')
     tracking.init_db()
     followups.init_db()
     whatsapp.init_db()
@@ -1670,7 +1660,7 @@ if __name__ == "__main__":
     except Exception as e:
         log("followups backfill failed:", e)
     log(
-        f"tracking: db={tracking.DB_PATH} dashboard={'protected' if tracking.PAGE_TOKEN else 'OPEN'}"
+        f"tracking: db={tracking.DB_PATH} dashboard={'protected' if tracking.PAGE_TOKEN else 'disabled'}"
     )
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=poll_watchdog_loop, daemon=True).start()
@@ -1679,4 +1669,5 @@ if __name__ == "__main__":
     threading.Thread(target=followup_loop, daemon=True).start()
     threading.Thread(target=wa_sync_loop, daemon=True).start()
     threading.Thread(target=followup_reconcile_loop, daemon=True).start()
-    HTTPServer(("0.0.0.0", PORT), Health).serve_forever()
+    with socketserver.UnixStreamServer(os.environ['WORKER_SOCKET'], Health) as server:
+        server.serve_forever()

@@ -20,7 +20,7 @@ _lock = threading.Lock()
 def claim(key):
     """Return True when this process is the first to claim `key`."""
     if not key:
-        return True
+        raise ValueError('notification requires a scoped key')
     try:
         with _lock:
             conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -37,6 +37,5 @@ def claim(key):
                 return cur.rowcount == 1
             finally:
                 conn.close()
-    except Exception:
-        # Fail open: a duplicate card is better than a silently dropped inquiry.
-        return True
+    except sqlite3.Error as exc:
+        raise RuntimeError('notification ledger unavailable') from exc

@@ -407,5 +407,6 @@ def build_digest(items: list) -> str:
     if len(items) > len(shown):
         lines.append(f"…还有 {len(items) - len(shown)} 个")
     lines.append("🔥 = 读过但没回，优先跟进；其余建议换渠道")
-    lines.append("打开面板：https://mail.wearhongxiu.com/tracking")
+    if os.getenv('ACCOUNT_ID'):
+        lines.append(f"面板路径：/a/{os.environ['ACCOUNT_ID']}/tracking")
     return "\n".join(lines)

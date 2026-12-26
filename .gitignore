@@ -12,3 +12,9 @@ import_contacts.py
 
 # Runtime business knowledge lives in Coolify persistent storage (/data/knowledge)
 knowledge/
+accounts-v1.json
+accounts/
+*.private.json
+.env*
+*.eml
+*.db*

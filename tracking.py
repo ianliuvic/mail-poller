@@ -11,7 +11,7 @@ No pre-registration needed: the row is created on the first hit.
 
 Config:
   TRACKING_DB                  sqlite path, default /data/tracking.db
-  TRACKING_PAGE_TOKEN          dashboard token; if empty the dashboard is open
+  TRACKING_PAGE_TOKEN          dashboard token; if empty the dashboard is disabled
   TRACKING_SELF_EMAILS         comma separated, defaults to the Hongxiu mailboxes
   TRACKING_SELF_IPS            comma separated, extra "our own" IPs
   TRACKING_DEDUPE_SECONDS      collapse repeated hits from same client, default 10
@@ -29,6 +29,8 @@ from http.cookies import SimpleCookie
 
 DB_PATH = os.environ.get("TRACKING_DB", "/data/tracking.db")
 PAGE_TOKEN = os.environ.get("TRACKING_PAGE_TOKEN", "").strip()
+ACCOUNT_ID = os.environ.get('ACCOUNT_ID', '')
+PREFIX = '/a/' + ACCOUNT_ID if ACCOUNT_ID else ''
 DEDUPE_SECONDS = int(os.environ.get("TRACKING_DEDUPE_SECONDS", "300"))
 
 SELF_EMAILS = {
@@ -252,6 +254,8 @@ def record(token: str, headers: dict, method: str, ip: str, query: dict) -> None
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
 
     with _connect() as conn:
+        if not conn.execute('SELECT 1 FROM tracking WHERE token = ?', (token,)).fetchone():
+            return
         cur = conn.execute(
             """SELECT at, ua, ip, is_self, is_bot, is_proxy, client_type FROM tracking_events
                WHERE token = ? ORDER BY id DESC LIMIT 1""",
@@ -463,6 +467,8 @@ def register(
     Used by the browser extension so the dashboard can list unopened pixels too.
     """
     token = (token or "").strip()
+    if ACCOUNT_ID and (not sender or sender.strip().lower() not in SELF_EMAILS):
+        return False
     if not token or len(token) > 512:
         return False
     email = (recipient or "").strip() or decode_token(token)
@@ -479,7 +485,9 @@ def register(
             row = conn.execute(
                 "SELECT thread_key FROM tracking WHERE token = ?", (parent,)
             ).fetchone()
-            if row and row[0]:
+            if not row:
+                return False
+            if row[0]:
                 thread = row[0]
         if not thread:
             thread = thread_key(email, subject)
@@ -673,7 +681,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 def _load_dashboard() -> str:
     try:
         with open(os.path.join(_HERE, "tracking_dashboard.html"), encoding="utf-8") as fh:
-            return fh.read()
+            html = fh.read()
+            for route in ('/tracking','/api/','/t/'):
+                html = html.replace("'" + route, "'" + PREFIX + route)
+            return html.replace('<title>', '<title>[' + ACCOUNT_ID + '] ')
     except OSError:
         return "<h1>dashboard file missing</h1>"
 
@@ -690,7 +701,7 @@ box-shadow:0 6px 24px rgba(0,0,0,.06)}h1{font-size:16px;margin:0 0 14px}
 input{width:100%;padding:9px 11px;border:1px solid #e6e8eb;border-radius:8px;font:inherit;margin-bottom:12px}
 button{width:100%;padding:10px;border:0;border-radius:8px;background:#1f2328;color:#fff;
 font:inherit;font-weight:600;cursor:pointer}</style></head>
-<body><form method="get" action="/tracking">
+<body><form method="post" action="/tracking">
 <h1>📮 邮件打开追踪</h1>
 <input type="password" name="token" placeholder="访问口令" autofocus>
 <button type="submit">进入</button>
@@ -713,7 +724,9 @@ def _cookie_token(headers) -> str:
 
 def authorized(headers, query: dict) -> bool:
     if not PAGE_TOKEN:
-        return True
+        return False
+    if ACCOUNT_ID:
+        return _cookie_token(headers) == PAGE_TOKEN
     supplied = (query.get("token") or [""])[0] if isinstance(query.get("token"), list) else query.get("token", "")
     return supplied == PAGE_TOKEN or _cookie_token(headers) == PAGE_TOKEN
 
@@ -737,7 +750,7 @@ def _tracking_key_ok(headers, query: dict) -> bool:
     expected = os.environ.get("TRACKING_REGISTER_KEY", "") or PAGE_TOKEN
     if not expected:
         return False
-    supplied = headers.get("x-tracking-key", "") or (query.get("key") or [""])[0]
+    supplied = headers.get("x-tracking-key", "")
     return supplied == expected
 
 
@@ -794,14 +807,18 @@ def handle(handler, method: str) -> bool:
         return True
 
     if path.rstrip("/") in ("/tracking", "/tracking/index.html"):
-        if not authorized(handler.headers, query):
-            _send(handler, 401, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        login = False
+        if method == 'POST' and PAGE_TOKEN:
+            raw = handler.rfile.read(int(handler.headers.get('content-length',0)))
+            login = urllib.parse.parse_qs(raw.decode()).get('token') == [PAGE_TOKEN]
+        if not login and not authorized(handler.headers, query):
+            page = LOGIN_HTML.replace('action="/tracking"', f'action="{PREFIX}/tracking"')
+            _send(handler, 401, page.encode("utf-8"), "text/html; charset=utf-8")
             return True
-        headers = []
-        supplied = query.get("token")
-        if supplied:
+        headers = [('Cache-Control','no-store')]
+        if login:
             headers.append(
-                ("Set-Cookie", f"tracking_auth={PAGE_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+                ("Set-Cookie", f"tracking_auth={PAGE_TOKEN}; Path={PREFIX}/; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000")
             )
         _send(
             handler,
@@ -1006,8 +1023,8 @@ def handle(handler, method: str) -> bool:
                 _send(handler, 204, b"", "text/plain", cors)
                 return True
             expected = os.environ.get("TRACKING_REGISTER_KEY", "") or PAGE_TOKEN
-            supplied = handler.headers.get("x-tracking-key", "") or (query.get("key") or [""])[0]
-            if expected and supplied != expected:
+            supplied = handler.headers.get("x-tracking-key", "")
+            if not expected or supplied != expected:
                 _send(handler, 401, b'{"error":"unauthorized"}', "application/json", cors)
                 return True
             try:
@@ -1015,6 +1032,9 @@ def handle(handler, method: str) -> bool:
                 payload = json.loads(handler.rfile.read(length) or b"{}")
             except Exception:
                 payload = {}
+            if method != 'POST' or payload.get('account_id') != ACCOUNT_ID:
+                _send(handler, 403, b'{}', 'application/json', cors)
+                return True
             ok = register(
                 payload.get("token", ""),
                 payload.get("recipient", ""),
