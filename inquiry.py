@@ -293,7 +293,7 @@ def build_flat_card(*, mailbox, from_, email, subject, date, summary, original, 
     }
 
 
-def _post(card, fallback=None):
+def _post(card, fallback=None, *, strict=False):
     payload = json.dumps({"msg_type": "interactive", "card": card}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         WEBHOOK_URL,
@@ -304,20 +304,22 @@ def _post(card, fallback=None):
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
-        log("webhook send failed:", exc)
+        log("webhook send failed:", type(exc).__name__)
+        if strict:
+            raise RuntimeError('webhook delivery unconfirmed') from exc
         return False
     if data.get("code") not in (0, None):
-        log("webhook rejected:", data.get("code"), data.get("msg"))
+        log("webhook rejected:", data.get("code"))
         if fallback is not None:
             log("retrying with the flat card layout")
-            return _post(fallback)
+            return _post(fallback, strict=strict)
         return False
     return True
 
 
 # ---------- entry point ----------
 
-def notify_if_new_inquiry(*, mailbox, folder, from_, email, subject, body, date):
+def notify_if_new_inquiry(*, mailbox, folder, from_, email, subject, body, date, strict=False):
     """Screen a stranger's first email and post it to the group.
 
     Returns True only when a card was delivered, so the caller can skip the
@@ -333,21 +335,21 @@ def notify_if_new_inquiry(*, mailbox, folder, from_, email, subject, body, date)
         embedded = form_customer_email(clean)
         if embedded:
             dedupe_key = embedded
-            log(f"form sender {email}: dedupe by customer {embedded}")
+            log('form dedupe by customer')
         else:
-            log(f"form sender {email}: no customer email in body, dedupe by sender")
+            log('form dedupe by sender')
     if already_screened(dedupe_key):
         return False
 
     result, err = judge(from_, subject, clean)
     if err or result is None:
-        log(f"screening failed for {dedupe_key}: {err}")
+        log('screening failed')
         return False
 
     _remember(dedupe_key, result["is_inquiry"], result["confidence"], result["reason"], subject)
     threshold = FORM_MIN_CONFIDENCE if is_form else MIN_CONFIDENCE
     if not result["is_inquiry"] or result["confidence"] < threshold:
-        log(f"not an inquiry: {dedupe_key} confidence={result['confidence']:.2f} reason={result['reason']}")
+        log('below inquiry threshold')
         return False
 
     inquiry_id = "INQ-" + datetime.now(BEIJING).strftime("%Y%m%d-%H%M%S")
@@ -363,7 +365,7 @@ def notify_if_new_inquiry(*, mailbox, folder, from_, email, subject, body, date)
         inquiry_id=inquiry_id,
     )
     card = build_card(**fields)
-    if not _post(card, build_flat_card(**fields)):
+    if not _post(card, build_flat_card(**fields), **({'strict': True} if strict else {})):
         return False
-    log(f"new inquiry forwarded: {email} confidence={result['confidence']:.2f} id={inquiry_id}")
+    log('new inquiry forwarded')
     return True
