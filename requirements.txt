@@ -1,0 +1,4 @@
+imapclient==4.3.0
+psycopg[binary]==3.3.11
+cryptography==50.0.2
+boto3==1.45.8

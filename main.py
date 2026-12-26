@@ -690,7 +690,82 @@ def format_notify_text(folder_label, label, from_, subject, summary, date):
 
 # ---------- loop ----------
 
+VAULT = None
+
+
+def vault_context(item):
+    addr = _extract_email(item['from'])
+    return bool(addr and addr in load_contacts_emails()), _is_reply(
+        item['in_reply_to'], item['references'], item['subject'])
+
+
+def vault_followup(item):
+    if item['account_id'] != ACCOUNT_ID:
+        raise PermissionError('wrong mailbox')
+    addr = _extract_email(item['from'])
+    if addr:
+        followups.note_reply(addr)
+
+
+def vault_notify(item, result, disposition):
+    from vault_source import Review
+    if item['account_id'] != ACCOUNT_ID or item['direction'] != 'received':
+        raise Review('wrong scope')
+    key = item['key']
+    ADAPTER.parse(key)
+    sender, subject = item['from'], item['subject']
+    address = _extract_email(sender)
+    folder = _folder_display(item['folder'])
+    body = item['body'] or mailai.html_to_text(item['html_body'])
+    summary = result['reason']
+    buyer = disposition == 'archive' and result['inquiry'] and not (item['contact'] or item['reply'])
+    label = ('客户' if item['contact'] else '回复' if item['reply'] else
+             '泳装相关' if buyer else '待复核' if disposition == 'review' else '业务邮件')
+    cache_mail(key, sender, subject, item['date'], folder, body, item['attachments'])
+    if not notify_ledger.claim(key):
+        raise Review('prior claim')
+    log_stats(dict(type='mail', folder=folder, **{'from':sender}, email=address,
+                   subject=subject, label=label, notify=True, summary=summary))
+    try:
+        if buyer and inquiry.notify_if_new_inquiry(mailbox=ACCOUNT_ID, folder=folder,
+                from_=sender, email=address, subject=subject, body=body, date=item['date'], strict=True):
+            return
+        args = (folder,label,sender,subject,summary,item['date'],address,_extract_name(sender))
+        if buyer or item['contact'] or item['reply']:
+            reply = feishu_send_inquiry_card_v2(*args,key,show_draft=buyer,show_contact=buyer,attachments=item['attachments'])
+        else:
+            reply = feishu_send_card(*args,False,key,attachments=item['attachments'])
+        if not reply or reply.get('code') != 0:
+            raise Review('delivery unconfirmed')
+    except Exception as e:
+        raise Review('delivery unconfirmed') from e
+
+
+def vault_poll():
+    poll_progress('cycle-start')
+    state = load_state()
+    errors = []
+    for folder in VAULT.folders:
+        try:
+            poll_progress('vault-search')
+            seed = state.get(json.dumps([ACCOUNT_ID,folder]))
+            if folder == VAULT.sent and Path(SENT_SET_FILE).exists():
+                sent = json.loads(Path(SENT_SET_FILE).read_text())
+                if sent['source'][:2] != [ACCOUNT_ID,folder]:
+                    raise ValueError('sent ownership')
+                seed = {'epoch':sent['source'][2], 'uid':sent['last_uid']}
+            VAULT.scan(folder,seed)
+        except Exception as e:
+            errors.append(e)
+    if errors:
+        poll_progress('vault-error',errors[0])
+    else:
+        poll_progress('cycle-complete')
+
+
 def poll_once():
+    if VAULT is not None:
+        return vault_poll()
     if not MAILBOXES:
         poll_progress("not-configured")
         return
@@ -1716,6 +1791,10 @@ if __name__ == "__main__":
     log(
         f"tracking: db={tracking.DB_PATH} dashboard={'protected' if tracking.PAGE_TOKEN else 'disabled'}"
     )
+    if Path(STATE_FILE).with_name('vault.private.json').exists():
+        import vault
+        VAULT = vault.Vault(ADAPTER)
+        VAULT.start(vault_context, vault_notify, vault_followup)
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=poll_watchdog_loop, daemon=True).start()
     threading.Thread(target=contacts_sync_loop, daemon=True).start()
