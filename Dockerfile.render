@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim AS base
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-uno python3-venv libseccomp2 \
+    libreoffice-writer libreoffice-impress libreoffice-calc \
+    fonts-noto-cjk fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements-render.txt ./
+# Debian's system interpreter supplies the matching native UNO bindings.
+RUN /usr/bin/python3 -m venv /opt/build-env && \
+    /opt/build-env/bin/pip install --only-binary=:all: --no-cache-dir \
+      --target /usr/local/lib/python3.13/dist-packages -r requirements-render.txt && \
+    rm -rf /opt/build-env && \
+    groupadd --gid 65532 render && useradd --uid 65532 --gid 65532 --home-dir /tmp \
+      --no-create-home --no-log-init --shell /usr/sbin/nologin render
+ENV PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8 HOME=/tmp
+COPY render_pages.py render_entry.py render_transport.py office_evidence.py ./
+USER 65532:65532
+FROM base AS verify
+COPY tests/test_render_pages.py ./tests/
+RUN --network=none /usr/bin/python3 -B -c 'import uno, render_entry, render_transport, render_pages; from office_evidence import office_supplement' && \
+    RENDER_OFFICE_TEST=1 /usr/bin/python3 -B -m unittest discover -s tests -p test_render_pages.py && \
+    touch /tmp/verified
+FROM base
+COPY --from=verify /tmp/verified /app/verified
+ENTRYPOINT ["/usr/bin/python3", "-B", "/app/render_entry.py"]

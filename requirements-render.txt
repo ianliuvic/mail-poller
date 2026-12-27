@@ -1,0 +1,4 @@
+pypdfium2==5.16.1
+Pillow==13.0.0
+defusedxml==0.7.1
+olefile==0.47

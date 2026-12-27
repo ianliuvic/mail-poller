@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+import clean_mail
 import mailai
 import providers
 import vault_source as src
@@ -26,6 +27,10 @@ class Vault:
         self.aid = adapter.id
         self.account = adapter.account
         self.cfg = cfg or json.loads(config_path().read_text())
+        self.deep_enabled = self.cfg.get("deep_enabled") is True
+        self.clean_enabled = self.cfg.get("clean_enabled") is True
+        if self.deep_enabled and not self.clean_enabled:
+            raise ValueError("deep requires cleaning")
         if self.cfg["owner"] != self.aid:
             raise PermissionError("owner")
         if self.cfg["r2"] and self.cfg["r2"].get("owner") != self.aid:
@@ -49,6 +54,17 @@ class Vault:
             c.close()
             raise PermissionError("database owner")
         return c
+
+    def deep_search(self, c, query):
+        if not query.strip():
+            raise ValueError("empty")
+        return c.execute(
+            """SELECT d.message,m.folder,m.epoch,m.uid,d.version,d.model,d.state,d.report
+            FROM deep_results d JOIN messages m ON m.id=d.message AND m.owner_id=d.owner_id
+            WHERE d.owner_id=%s AND strpos(lower(d.report::text),lower(%s))>0
+            ORDER BY d.updated DESC LIMIT 25""",
+            (self.aid, query),
+        ).fetchall()
 
     def enqueue(self, c, mid, stage):
         c.execute(
@@ -140,26 +156,75 @@ class Vault:
             (
                 header,
                 Jsonb(item),
-                src.fingerprint(item),
-                mailai.DEEPSEEK_MODEL,
-                src.RULE,
+                clean_mail.digest(item)
+                if self.clean_enabled
+                else src.fingerprint(item),
+                clean_mail.MODEL if self.clean_enabled else mailai.DEEPSEEK_MODEL,
+                clean_mail.VERSION if self.clean_enabled else src.RULE,
                 m["id"],
             ),
         )
         if m["live"]:
             self.enqueue(c, m["id"], "screen")
-            if m["direction"] == "received":
+            if m["direction"] == "received" and not self.clean_enabled:
                 self.enqueue(c, m["id"], "followup")
+
+    def save_clean(self, c, m, report):
+        c.execute(
+            """INSERT INTO clean_results(owner_id,message,version,model,report)
+          VALUES (%s,%s,%s,%s,%s) ON CONFLICT(message,version) DO UPDATE SET
+          report=excluded.report,model=excluded.model,updated=now()""",
+            (self.aid, m["id"], clean_mail.VERSION, clean_mail.MODEL, Jsonb(report)),
+        )
+
+    def verified(self, m):
+        item = m["item"] or {}
+        return (
+            m["folder"] in self.folders
+            and item.get("account_id") == self.aid
+            and item.get("key") == self.adapter.key(m["folder"], m["epoch"], m["uid"])
+            and item.get("direction") == m["direction"]
+            and (item.get("folder"), item.get("uidvalidity"), item.get("uid"))
+            == (m["folder"], m["epoch"], m["uid"])
+        )
 
     def screen(self, c, m):
         item = m["item"]
-        fp = src.fingerprint(item)
-        cached = c.execute(
-            "SELECT result FROM messages WHERE fingerprint=%s AND result IS NOT NULL AND disposition!='review' ORDER BY id LIMIT 1",
-            (fp,),
-        ).fetchone()
-        result = cached["result"] if cached else src.classify(item)
-        action = src.assess(result, item)
+        if not self.clean_enabled and (
+            "clean" in item or m["rules"] == clean_mail.VERSION
+        ):
+            raise src.Review("clean disabled")
+        if self.clean_enabled:
+            if not self.verified(m):
+                raise src.Review("scope")
+            result, report = clean_mail.classify(
+                item, lambda: clean_mail.parent_context(c, item)
+            )
+            fp = report["input_hash"]
+            action = src.assess(result, item)
+            if report["state"] != "complete":
+                action = "review"
+                result["reason"] = "正文归属或上下文待复核"
+            if action == "metadata":
+                report = {"state": "metadata", "input_hash": fp}
+            else:
+                item = {**item, "clean": report}
+            self.save_clean(c, m, report)
+            if (
+                m["live"]
+                and m["direction"] == "received"
+                and action == "archive"
+                and report["state"] == "complete"
+            ):
+                self.enqueue(c, m["id"], "followup")
+        else:
+            fp = src.fingerprint(item)
+            cached = c.execute(
+                "SELECT result FROM messages WHERE fingerprint=%s AND result IS NOT NULL AND disposition!='review' ORDER BY id LIMIT 1",
+                (fp,),
+            ).fetchone()
+            result = cached["result"] if cached else src.classify(item)
+            action = src.assess(result, item)
         if action == "metadata":
             item = {
                 k: item[k]
@@ -188,14 +253,26 @@ class Vault:
                 action,
                 Jsonb(item),
                 action == "metadata",
-                mailai.DEEPSEEK_MODEL,
-                src.RULE,
+                clean_mail.MODEL if self.clean_enabled else mailai.DEEPSEEK_MODEL,
+                clean_mail.VERSION if self.clean_enabled else src.RULE,
                 fp,
                 m["id"],
             ),
         )
-        if action == "archive":
+        if action == "archive" or (self.clean_enabled and action == "review"):
             self.enqueue(c, m["id"], "archive")
+            if (
+                action == "archive"
+                and self.deep_enabled
+                and m["disposition"] == "review"
+            ):
+                # A later successful screen may follow an already archived review.
+                prior = c.execute(
+                    "SELECT state FROM jobs WHERE message=%s AND stage='archive'",
+                    (m["id"],),
+                ).fetchone()
+                if prior and prior["state"] in ("done", "review"):
+                    self.enqueue(c, m["id"], "deep")
         if (
             action in ("archive", "review")
             and m["live"]
@@ -206,11 +283,15 @@ class Vault:
 
     def work(self, stage, context=None, notify=None, followup=None):
         # A lost connection releases the row lock. No out-of-band lease to expire.
+        if stage == "deep" and not self.deep_enabled:
+            return False
         with self.db() as c:
+            if stage in ("deep", "screen"):
+                c.execute("SET LOCAL idle_in_transaction_session_timeout = '20min'")
             m = c.execute(
                 """SELECT m.*,j.attempts FROM jobs j JOIN messages m ON j.message=m.id
                 WHERE j.stage=%s AND j.state='pending' AND j.due<=now() AND m.owner_id=%s
-                ORDER BY m.live DESC,j.due,m.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED""",
+                ORDER BY m.live DESC,j.due,m.id LIMIT 1 FOR UPDATE OF j,m SKIP LOCKED""",
                 (stage, self.aid),
             ).fetchone()
             if not m:
@@ -225,10 +306,17 @@ class Vault:
                         state = self.screen(c, m)
                     elif stage == "archive":
                         objects = src.archive(self.adapter, self.cfg["r2"], m["item"])
+                        if any(obj.get("error") for obj in objects):
+                            state = "review"
+                            error = "PartialArchive"
                         c.execute(
                             "UPDATE messages SET objects=%s WHERE id=%s",
                             (Jsonb(objects), m["id"]),
                         )
+                    elif stage == "deep":
+                        import deep
+
+                        state = deep.process(self, c, m)
                     elif stage == "followup":
                         if not m["live"] or m["direction"] != "received":
                             raise src.Review("silent")
@@ -252,6 +340,53 @@ class Vault:
                     if isinstance(e, src.Review) or m["attempts"] >= 4
                     else "pending"
                 )
+            if (
+                stage == "screen"
+                and error
+                and state == "review"
+                and self.clean_enabled
+                and self.verified(m)
+            ):
+                report = {
+                    "state": "review",
+                    "error": error,
+                    "version": clean_mail.VERSION,
+                    "model": clean_mail.MODEL,
+                }
+                self.save_clean(c, m, report)
+                self.enqueue(c, m["id"], "archive")
+                c.execute(
+                    "UPDATE messages SET disposition='review',item=%s,result=%s WHERE id=%s",
+                    (
+                        Jsonb({**m["item"], "clean": report}),
+                        Jsonb({"reason": "正文清洗失败，待复核", "inquiry": False}),
+                        m["id"],
+                    ),
+                )
+                if m["live"] and m["direction"] == "received":
+                    self.enqueue(c, m["id"], "notify")
+            if (
+                stage == "archive"
+                and self.deep_enabled
+                and m["disposition"] == "archive"
+                and m["item"].get("clean", {}).get("state") == "complete"
+                and m["live"]
+                and state in ("done", "review")
+            ):
+                # A failed archive still permits a body-only report. If repaired,
+                # re-evaluate the new object manifest without touching delivery.
+                self.enqueue(c, m["id"], "deep")
+                if state == "done" or error == "PartialArchive":
+                    c.execute(
+                        "UPDATE jobs SET state='pending',attempts=0,due=now(),error=NULL WHERE message=%s AND stage='deep' AND state IN ('done','review')",
+                        (m["id"],),
+                    )
+            if state == "continue":
+                c.execute(
+                    "UPDATE jobs SET due=now(),attempts=0,error=NULL WHERE message=%s AND stage='deep'",
+                    (m["id"],),
+                )
+                return True
             c.execute(
                 """UPDATE jobs SET state=%s,error=%s,attempts=attempts+1,due=now()+%s*interval '1 second'
                 WHERE message=%s AND stage=%s""",
@@ -269,7 +404,10 @@ class Vault:
                     print("vault", stage, type(e).__name__, flush=True)
                 time.sleep(5)
 
-        for stage in ("fetch", "screen", "archive", "notify", "followup"):
+        stages = ["fetch", "screen", "archive", "notify", "followup"]
+        if self.deep_enabled:
+            stages.append("deep")
+        for stage in stages:
             threading.Thread(target=loop, args=(stage,), daemon=True).start()
 
     def status(self):
@@ -300,6 +438,9 @@ def cli():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("review")
+    sub.add_parser("deep-search")
+    detail = sub.add_parser("attachment-results")
+    detail.add_argument("message", type=int)
     s = sub.add_parser("search")
     s.add_argument("--thread", action="store_true")
     b = sub.add_parser("backfill")
@@ -309,7 +450,7 @@ def cli():
     b.add_argument("--limit", type=int, default=50)
     r = sub.add_parser("retry")
     r.add_argument("message", type=int)
-    r.add_argument("stage", choices=["screen", "archive", "fetch"])
+    r.add_argument("stage", choices=["screen", "archive", "fetch", "deep"])
     args = p.parse_args()
     with accounts.registry() as db:
         a = db["accounts"][args.id]
@@ -332,13 +473,32 @@ def cli():
                         ).fetchall()
                     )
                 )
-            elif args.cmd == "retry":
+            elif args.cmd == "attachment-results":
                 print(
-                    c.execute(
-                        "UPDATE jobs SET state='pending',due=now(),attempts=0 WHERE message=%s AND stage=%s AND state='review'",
-                        (args.message, args.stage),
-                    ).rowcount
+                    json.dumps(
+                        c.execute(
+                            """SELECT a.attachment_id,a.version,a.fingerprint,a.report FROM attachment_results a
+                    JOIN messages m ON a.message=m.id AND m.owner_id=a.owner_id
+                    WHERE a.owner_id=%s AND a.message=%s ORDER BY a.updated""",
+                            (v.aid, args.message),
+                        ).fetchall()
+                    )
                 )
+            elif args.cmd == "deep-search":
+                query = input().strip()
+                print(json.dumps(v.deep_search(c, query)))
+            elif args.cmd == "retry":
+                changed = c.execute(
+                    "UPDATE jobs SET state='pending',due=now(),attempts=0 WHERE message=%s AND stage=%s AND state='review'",
+                    (args.message, args.stage),
+                ).rowcount
+                if changed and args.stage == "deep":
+                    c.execute(
+                        """UPDATE attachment_results SET report=jsonb_set(report,'{retry}','true'::jsonb)
+                        WHERE message=%s AND owner_id=%s AND report->>'status' IN ('failed','partial')""",
+                        (args.message, v.aid),
+                    )
+                print(changed)
             else:
                 query = input().strip()
                 if not query:
