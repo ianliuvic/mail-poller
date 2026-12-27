@@ -1,5 +1,7 @@
 # 隔离渲染和逐页证据（默认关闭）
 
+[Linux 隔离验证、合成盲测与限制](VISUAL_TRIAL.md)
+
 仅适用于已授权的 [深度任务](DEEP.md)。每账号配置需依次明确启用 `clean_enabled`、`deep_enabled`、`page_enabled`（布尔值 true）。配置缺失、隔离服务不存在、文件校验失败、渲染或补充材料异常时保留缺项并进入复核，不把失败的 Office、PDF 转交原生整件解析。新规则使用 `pipeline-4` 和独立的 `page_review.VERSION`；更改渲染、批注、提示或证据规则都应提升版本。沿用 `deep.sql` 的表；不自动扫描历史数据。
 
 ## 安全边界
