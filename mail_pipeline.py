@@ -96,7 +96,7 @@ def unavailable(slot, reason, status="failed"):
     }
 
 
-def inspect_one(c, ctx, slot, obj, load):
+def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
     aid = ctx["account_id"]
     ids = []
     cleanup = True
@@ -110,17 +110,46 @@ def inspect_one(c, ctx, slot, obj, load):
         return unavailable(slot, "ownership_or_digest")
     if type(obj.get("size")) != int or not 0 < obj["size"] <= deep.MAX_FILE:
         return unavailable(slot, "file_limit", "unsupported")
+    import render_transport
+
+    if ext in render_transport.FORMATS:
+        if not pages:
+            return unavailable(slot, "page_disabled", "unsupported")
+        import page_review
+
+        try:
+            return page_review.inspect(c, ctx, slot, obj, load(obj), ext, remaining)
+        except Exception:  # noqa: BLE001 - isolate document failures
+            return {
+                **unavailable(slot, "page_failure"),
+                "page_cost": remaining,
+                "cleanup_confirmed": False,
+            }
     key = (aid, slot["sha256"], ext, deep.MODEL, deep.FILE_VERSION)
     reads = []
     verified = []
+    original = None
+    original_part = None
 
     def read(force):
+        nonlocal original, original_part
         if force:
             deep.invalidate(c, key)
-        raw = load(obj)
+        if original is None:
+            original = load(obj)
+        raw = original
         data, reused, part = deep.reading(
-            c, aid, obj, raw, ext, ids, force=force, with_original=True
+            c,
+            aid,
+            obj,
+            raw,
+            ext,
+            ids,
+            force=force,
+            with_original=True,
+            original_part=original_part,
         )
+        original_part = part
         reads.append(
             {"reused": reused, "checksum": clean_mail.digest(data) if data else None}
         )
@@ -168,7 +197,7 @@ def inspect_one(c, ctx, slot, obj, load):
     }
 
 
-def advance(c, m, fp, load):
+def advance(c, m, fp, load, *, pages=False):
     item = m["item"]
     objects = m["objects"] or []
     ctx = context(item, objects)
@@ -183,6 +212,7 @@ def advance(c, m, fp, load):
         key,
     ).fetchall()
     saved = {r["attachment_id"]: r["report"] for r in rows}
+    remaining = max(0, 48 - sum(r.get("page_cost", 0) for r in saved.values()))
     total = 0
     processed = False
     for n, slot in enumerate(manifest, 1):
@@ -210,7 +240,9 @@ def advance(c, m, fp, load):
         elif processed:
             continue
         else:
-            report = inspect_one(c, ctx, slot, obj, load)
+            report = inspect_one(
+                c, ctx, slot, obj, load, pages=pages, remaining=remaining
+            )
             processed = True
         report.update(account_id=aid, message_id=ctx["message_id"])
         saved[sid] = report

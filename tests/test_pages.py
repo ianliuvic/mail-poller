@@ -1,0 +1,216 @@
+import base64
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+import clean_mail
+import deep
+import mail_pipeline
+import page_review as pr
+import render_broker
+import render_transport as rt
+from tests.test_deep import item
+from tests.test_pipeline import obj
+
+RAW = b"%PDF-1.7"
+IMG = b"\xff\xd8\xffimage"
+
+
+def context():
+    m = item()
+    m["attachments"] = [{"filename": "doc.pdf", "content_type": "application/pdf"}]
+    return mail_pipeline.context(m, [{}, obj(RAW)])
+
+
+def answer(refs):
+    return {
+        "refs": refs,
+        "usage": "报价",
+        "usage_quote": "K14",
+        "conflict": False,
+        "complete": True,
+        "rows": [],
+        "uncertainties": [],
+    }
+
+
+class Pages(unittest.TestCase):
+    def test_manifest(self):
+        page = {"id": "page 1", "normal": base64.b64encode(IMG).decode()}
+        m = {
+            "pages": [page],
+            "annotations": [],
+            "complete": True,
+            "issues": [],
+            "has_formulas": False,
+        }
+        self.assertEqual(rt.validate(m, "pdf")[0], [("page 1", [IMG])])
+        for change in [
+            {"pages": [page, page]},
+            {"pages": [dict(page, normal="bad")]},
+            {"complete": 1},
+            {"annotations": [{"text": "extra"}]},
+            {"has_formulas": True},
+        ]:
+            with self.assertRaises((ValueError, KeyError)):
+                rt.validate({**m, **change}, "pdf")
+
+    def test_container_policy(self):
+        with self.assertRaises(ValueError):
+            render_broker.command("latest", "test")
+        args = render_broker.command("sha256:" + "b" * 64, "test")
+        for flag in [
+            "--network=none",
+            "--read-only",
+            "--user=65532:65532",
+            "--unsetenv-all",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--log-driver=none",
+            "--pull=never",
+        ]:
+            self.assertIn(flag, args)
+        self.assertFalse(
+            any("socket" in a or "docker.sock" in a or "volume" in a for a in args)
+        )
+
+    def test_closed_without_isolation(self):
+        ctx = context()
+        with (
+            patch.object(rt, "render", side_effect=FileNotFoundError) as render,
+            patch.object(deep, "call") as call,
+        ):
+            for pages in (False, True):
+                report = mail_pipeline.inspect_one(
+                    Mock(),
+                    ctx,
+                    ctx["attachments"][0],
+                    obj(RAW),
+                    lambda _: RAW,
+                    pages=pages,
+                    remaining=48,
+                )
+                self.assertIn(
+                    report["uncertainties"][0],
+                    ("page_disabled", "isolated_render_unavailable"),
+                )
+            render.assert_called_once()
+            call.assert_not_called()
+
+    def test_changed_read_keeps_both(self):
+        with (
+            patch.object(
+                rt, "render", return_value=([("p1", [IMG, IMG + b"2"])], [], False, [])
+            ),
+            patch.object(
+                pr, "read_lines", side_effect=[(["OB-1"], False), (["OP-1"], True)]
+            ),
+        ):
+            data = pr.objective(RAW, "pdf", 48)
+        self.assertEqual(data["units"], [["p1", ["OB-1"]], ["retry:p1", ["OP-1"]]])
+        self.assertFalse(pr.valid(data))
+        self.assertIn("reading_disagreement", data["issues"])
+
+    def test_budget_and_partial(self):
+        def read(_, content):
+            url = content[1]["image_url"]["url"]
+            self.assertNotIn("K14", json.dumps(content))
+            if base64.b64decode(url.split(",")[1]) == IMG:
+                raise TimeoutError
+            return ["row"], True
+
+        with (
+            patch.object(
+                rt,
+                "render",
+                return_value=(
+                    [("p1", [IMG, IMG]), ("p2", [IMG + b"b"]), ("p3", [IMG])],
+                    [],
+                    False,
+                    [],
+                ),
+            ),
+            patch.object(pr, "read_lines", read),
+        ):
+            data = pr.objective(RAW, "pdf", 4)
+        self.assertEqual(data["units"], [["p2", ["row"]]])
+        self.assertEqual(data["cost"], 3)
+        self.assertEqual(data["expected"], ["p1", "p2", "p3"])
+        self.assertIn("page_budget", data["issues"])
+        self.assertIn("page_incomplete", data["issues"])
+
+    def test_reuse_account_and_format_scope(self):
+        ctx = context()
+        slot = ctx["attachments"][0]
+        db = Mock()
+        data = {
+            "units": [["p1", ["number"]]],
+            "expected": ["p1"],
+            "history": {"p1": [True]},
+            "cleanup": True,
+            "issues": [],
+            "cost": 1,
+        }
+        key = ("a", slot["sha256"], "pdf", deep.MODEL, pr.VERSION)
+        with (
+            patch.object(pr, "ask", return_value=answer([1])),
+            patch.object(rt, "render", side_effect=FileNotFoundError) as render,
+        ):
+            for owner, ext, version in [
+                ("a", "pdf", pr.VERSION),
+                ("b", "pdf", pr.VERSION),
+                ("a", "docx", pr.VERSION),
+                ("a", "pdf", "old"),
+            ]:
+                db.execute.return_value.fetchone.return_value = {
+                    "reading": data,
+                    "checksum": clean_mail.digest(
+                        [(owner, key[1], ext, key[3], version), data]
+                    ),
+                }
+                row = pr.inspect(db, ctx, slot, obj(RAW), RAW, "pdf", 4)
+                self.assertEqual(
+                    row["reused"], (owner, ext, version) == ("a", "pdf", pr.VERSION)
+                )
+            self.assertEqual(render.call_count, 3)
+
+    def test_reject_out_of_range_and_missing_coverage(self):
+        data = {
+            "units": [["p1", ["alpha"]], ["p2", ["beta"]]],
+            "expected": ["p1", "p2"],
+            "issues": [],
+        }
+        for refs in [[True], [3], [1], [1, 1]]:
+            with patch.object(pr, "ask", return_value=answer(refs)):
+                row = pr.review(context(), "a1", data)
+                self.assertNotEqual(row["status"], "complete")
+
+    def test_cleanup_and_notes(self):
+        notes = [{"id": "n1", "location": "Main!B5", "text": "change?"}]
+
+        def fake_native(_, ext, ids):
+            if ext == "xlsx":
+                ids.append("file-api-test")
+            return {}
+
+        with (
+            patch.object(
+                rt, "render", return_value=([("Main p1", [IMG])], notes, True, [])
+            ),
+            patch.object(deep, "native", fake_native),
+            patch.object(deep, "call", return_value={"deleted": False}) as delete,
+            patch.object(
+                pr,
+                "read_lines",
+                side_effect=[
+                    (["table"], True),
+                    (["n1 change?"], True),
+                    (["Main!A5 =1+2"], True),
+                ],
+            ),
+        ):
+            data = pr.objective(b"x", "xlsx", 48)
+        self.assertFalse(data["cleanup"])
+        self.assertIn("cleanup_unconfirmed", data["issues"])
+        self.assertEqual(data["units"][1], ["note:n1 Main!B5", ["change?"]])
+        delete.assert_called_once()
