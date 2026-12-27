@@ -355,3 +355,44 @@ class Pages(unittest.TestCase):
         self.assertEqual(
             data["positions"]["p001-r01-c01"]["retry_tiles"][0]["canvas"], [2400, 3200]
         )
+
+    def test_zoom_nonfirst_sheet_tile_requires_whole_region(self):
+        base = {
+            "page": 2,
+            "sheet": "Main",
+            "canvas": [2950, 500],
+            "region": [1920, 0, 2950, 500],
+        }
+        tiles = [(f"k{n}", [bytes([n])]) for n in range(4)]
+        positions = {
+            k: dict(
+                base,
+                zoom=2,
+                canvas=[5900, 1000],
+                region=[n * 1920, 0, min(5900, n * 1920 + 2048), 1000],
+            )
+            for n, (k, _) in enumerate(tiles)
+        }
+
+        def zoom(entries):
+            with patch.object(
+                rt,
+                "render",
+                return_value=(
+                    entries,
+                    [],
+                    False,
+                    ["selected_page_only", "render_incomplete"],
+                    positions,
+                ),
+            ) as render:
+                images, _ = pr.enlarged(RAW, "xlsx", base)
+                render.assert_called_once_with(RAW, "xlsx", 2)
+                return images
+
+        self.assertEqual(zoom(tiles), [bytes([n]) for n in (1, 2, 3)])
+        with self.assertRaises(ValueError):
+            zoom(tiles[:-1])
+        positions["k3"]["sheet"] = "Other"
+        with self.assertRaises(ValueError):
+            zoom(tiles)
