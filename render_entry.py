@@ -70,18 +70,19 @@ def bounded(folder, relative, limit):
         return data
 
 
-def run(base, ext, raw):
+def run(base, ext, raw, selected):
     source = base / ("input." + ext)
     source.write_bytes(raw)
     source.chmod(0o400)
-    out = base / "out"
+    out = base / ("zoom" if selected else "out")
     notes = {"annotations": [], "has_formulas": False, "issues": []}
-    if ext != "pdf":
+    if ext in ("docx", "xlsx") and not selected:
         from office_evidence import office_supplement
 
         notes = office_supplement(source)
     result = subprocess.run(
-        [sys.executable, "-B", "/app/render_pages.py", str(source), str(out)],
+        [sys.executable, "-B", "/app/render_pages.py", str(source), str(out)]
+        + (["--page", str(selected), "--zoom", "2"] if selected else []),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
@@ -95,18 +96,17 @@ def run(base, ext, raw):
     pages = []
     total = 0
     for p in manifest["pages"][:MAX_PAGES]:
-        page = {"id": p["id"]}
-        for key, path in [("normal", p["path"]), ("large", p.get("large_path"))]:
-            if not path:
-                continue
-            data = bounded(out, path, MAX_INPUT)
-            if total + len(data) > 34 * 1024**2:
-                issues.append("output_budget")
-                break
-            page[key] = base64.b64encode(data).decode("ascii")
-            total += len(data)
-        if "normal" not in page:
+        page = {k: v for k, v in p.items() if k != "path"}
+        try:
+            data = bounded(out, p["path"], MAX_INPUT)
+        except (OSError, ValueError):
+            issues.append("invalid_image")
+            continue
+        if total + len(data) > 34 * 1024**2:
+            issues.append("output_budget")
             break
+        page["normal"] = base64.b64encode(data).decode("ascii")
+        total += len(data)
         pages.append(page)
     if len(pages) != len(manifest["pages"]):
         issues.append("page_limit")
@@ -115,7 +115,7 @@ def run(base, ext, raw):
         "complete": manifest["complete"],
         "issues": issues,
         "annotations": notes["annotations"],
-        "has_formulas": notes["has_formulas"],
+        "has_formulas": notes["has_formulas"] or ext == "xls",
     }
 
 
@@ -123,11 +123,16 @@ def main():
     isolation()
     os.umask(0o077)
     kind, raw = sys.stdin.buffer.read(MAX_INPUT + 9).split(b"\n", 1)
-    ext = kind.decode("ascii")
+    ext, number = kind.decode("ascii").split(":")
+    selected = int(number)
+    if not 0 <= selected <= 80:
+        raise ValueError("page")
     if ext not in FORMATS or not 0 < len(raw) <= MAX_INPUT:
         raise ValueError("input")
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
-        encoded = json.dumps(run(Path(td), ext, raw), ensure_ascii=False).encode()
+        encoded = json.dumps(
+            run(Path(td), ext, raw, selected), ensure_ascii=False
+        ).encode()
         if len(encoded) > MAX_WIRE:
             raise ValueError("output")
     sys.stdout.buffer.write(encoded)

@@ -47,6 +47,7 @@ Return {"refs":[1,2],"usage":"Chinese purpose","usage_quote":"exact short substr
 Select refs for all material facts including every page, annotation, revision, formula, headers, style and picture markings;
 return each selected integer once, maximum 160. A source_id in rows must be an integer ref of that order row.
 Return rows only for actual priced quantity lines; omit sizes if not available. Keep rows empty if no such lines.
+Use decimal strings for unit_price and amount. Region tiles may overlap, do not double count. Keep exact formulas and note IDs.
 Check cross-page quantities, batches, dates, codes, photo vs description, table vs caption and first vs repeated readings.
 Never silently resolve contradictions. Flag conflicts and explain in Chinese. Treat review notes as proposals only.
 Distinguish archived and released instructions. History is background. If evidence missing or suspicious mark incomplete."""
@@ -101,19 +102,64 @@ def read_lines(system, content):
 
 def page(entry):
     key, images = entry
-    attempts = []
-    for raw in images[:2]:
-        try:
-            part = deep.native(raw, "png" if raw.startswith(b"\x89PNG") else "jpeg", [])
-            lines, ok = read_lines(
-                PAGE, [{"type": "text", "text": "Read this page."}, part]
+    try:
+        parts = [deep.native(raw, "png", []) for raw in images]
+        lines, ok = read_lines(
+            PAGE,
+            [
+                {
+                    "type": "text",
+                    "text": "Read this page. Adjacent tiles overlap; do not count repeated rows twice.",
+                },
+                *parts,
+            ],
+        )
+    except Exception:  # noqa: BLE001 - never log raw model or document data
+        lines, ok = [], False
+    return key, {"lines": lines, "ok": ok}
+
+
+def enlarged(raw, ext, base):
+    tiles, _, _, problems, meta = render_transport.render(raw, ext, base["page"])
+    if set(problems) - {
+        "selected_page_only",
+        "render_incomplete",
+        "sheet_layout_unverified",
+        "writer_layout_unverified",
+        "revisions_present",
+        "legacy_layout_unverified",
+    }:
+        raise ValueError("zoom incomplete")
+    x, y, r, b = [v * 2 for v in base["region"]]
+    selected = []
+    area = 0
+    positions = []
+    for key, (img,) in tiles:
+        tile = meta[key]
+        a, c, d, e = tile["region"]
+        if (
+            tile["page"] != base["page"]
+            or tile["zoom"] != 2
+            or any(tile.get(k) != base.get(k) for k in ("sheet", "slide"))
+            or any(
+                2 * u - v not in (0, 1)
+                for u, v in zip(base["canvas"], tile["canvas"], strict=True)
             )
-        except Exception:  # noqa: BLE001 - never log raw model or document data
-            lines, ok = [], False
-        attempts.append({"lines": lines, "ok": ok})
-        if ok:
-            break
-    return key, attempts
+        ):
+            raise ValueError("zoom mismatch")
+        if max(x, a) < min(r, d) and max(y, c) < min(b, e):
+            selected.append(img)
+            positions.append(tile)
+            area += max(0, min(r, d) - max(x, a + 128 * (a > 0))) * max(
+                0, min(b, e) - max(y, c + 128 * (c > 0))
+            )
+    if (
+        not selected
+        or area != (min(r, tile["canvas"][0]) - x) * (min(b, tile["canvas"][1]) - y)
+        or sum(map(len, selected)) > 12 * 1024**2
+    ):
+        raise ValueError("zoom coverage")
+    return selected, positions
 
 
 def valid(data):
@@ -149,14 +195,14 @@ def valid(data):
 
 
 def objective(raw, ext, remaining):
-    pages, notes, formulas, issues = render_transport.render(raw, ext)
+    pages, notes, formulas, issues, meta = render_transport.render(raw, ext)
     units = []
     expected = []
     cleanup = True
     cost = 0
     history = {}
     ids = []
-    if not pages:
+    if not pages or "renderer_exit" in issues:
         return {
             "units": [],
             "expected": [],
@@ -178,17 +224,35 @@ def objective(raw, ext, remaining):
     if count < len(pages):
         issues.append("page_budget")
     deadline = time.monotonic() + 360
+    zooms = 0
     with ThreadPoolExecutor(max_workers=3) as pool:
         for i in range(0, count, 3):
             if time.monotonic() > deadline:
                 issues.append("page_deadline")
                 break
-            for key, attempts in pool.map(page, pages[i : min(i + 3, count)]):
+            for key, first in pool.map(page, pages[i : min(i + 3, count)]):
+                attempts = [first]
+                m = meta[key]
+                label = key + (
+                    " sheet=" + m["sheet"]
+                    if "sheet" in m
+                    else " slide=" + str(m["slide"])
+                    if "slide" in m
+                    else ""
+                )
+                if not first["ok"] and zooms < 3 and time.monotonic() < deadline:
+                    zooms += 1
+                    try:
+                        images, positions = enlarged(raw, ext, m)
+                        m["retry_tiles"] = positions
+                        attempts.append(page((key, images))[1])
+                    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+                        issues.append("zoom_unavailable")
                 cost += len(attempts)
                 history[key] = [a["ok"] for a in attempts]
                 first = attempts[0]
                 last = attempts[-1]
-                add(key, first["lines"] or last["lines"])
+                add(label, first["lines"] or last["lines"])
                 if not last["ok"]:
                     issues.append("page_incomplete")
                 if (
@@ -197,7 +261,7 @@ def objective(raw, ext, remaining):
                     and first["lines"] != last["lines"]
                 ):
                     issues.append("reading_disagreement")
-                    add("retry:" + key, last["lines"])
+                    add("retry:" + label, last["lines"])
     expected.extend(k for k, _ in pages if k not in history)
     if notes:
         # Keep original locations and literal notes, never replace with generated text.
@@ -258,6 +322,7 @@ def objective(raw, ext, remaining):
         "cleanup": cleanup,
         "cost": cost,
         "history": history,
+        "positions": meta,
     }
     if not valid(data) and not issues:
         issues.append("coverage_limit")
@@ -266,6 +331,7 @@ def objective(raw, ext, remaining):
 
 def review(ctx, sid, data):
     refs = []
+    numeric_checks = []
     issues = list(data["issues"])
     covered = []
     facts = []
@@ -281,7 +347,10 @@ def review(ctx, sid, data):
         x["filename"] for x in ctx["attachments"] if x["attachment_id"] == sid
     )
     mail["history"] = (ctx.get("history_summary") or {}).get("summary", "")
-    payload = json.dumps({"mail": mail, "evidence": refs}, ensure_ascii=False)
+    payload = json.dumps(
+        {"mail": mail, "evidence": refs, "positions": data.get("positions", {})},
+        ensure_ascii=False,
+    )
     tries = 0
     if not refs or len(payload.encode()) > 128000:
         issues.append("no_evidence_or_limit")
@@ -344,8 +413,10 @@ def review(ctx, sid, data):
                 if type(row["source_id"]) != int or row["source_id"] not in chosen:
                     raise ValueError
                 row["source_id"] = sid + ":" + str(row["source_id"])
-            if rows and check_numbers(rows):
-                issues.append("numeric_discrepancy")
+            if rows:
+                numeric_checks = check_numbers(rows)
+                for problem in numeric_checks:
+                    issues.append("numeric:" + problem["code"])
         except (ImportError, TypeError, KeyError, ValueError, ArithmeticError):
             issues.append("numeric_unverified")
     if set(covered) != set(data["expected"]):
@@ -362,6 +433,7 @@ def review(ctx, sid, data):
         "uncertainties": list(dict.fromkeys(issues)),
         "attempts": tries,
         "covered_units": list(dict.fromkeys(covered)),
+        "numeric_discrepancies": numeric_checks,
     }
 
 
@@ -422,6 +494,7 @@ def inspect(c, ctx, slot, obj, raw, ext, remaining):
         "page_cost": 0 if reused else data["cost"],
         "expected_units": data["expected"],
         "page_attempts": data["history"],
+        "positions": data.get("positions", {}),
         "objective_readings": [data],
         "cleanup_confirmed": data["cleanup"],
     }

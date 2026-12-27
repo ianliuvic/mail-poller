@@ -108,8 +108,17 @@ def run(v, uid, path, fields):
         patch.object(deep, "read_object", return_value=raw),
         patch.object(vault.src, "archive", return_value=objects),
     ):
-        for stage in ["screen", "archive", "deep", "deep"]:
-            v.work(stage)
+        for stage in ["screen", "archive", "deep"]:
+            for _ in range(7):
+                if not v.work(stage):
+                    break
+                # Accelerate backoff only in this private synthetic database.
+                with v.db() as c:
+                    if not c.execute(
+                        "UPDATE jobs SET due=now() WHERE message=%s AND stage=%s AND state='pending'",
+                        (mid, stage),
+                    ).rowcount:
+                        break
         with v.db() as c:
             result = (
                 c.execute(
@@ -133,12 +142,17 @@ def run(v, uid, path, fields):
         ]
         score = {}
         if evidence:
-            score = page_review.ask(
-                PROMPT,
-                json.dumps(
-                    {"fields": fields, "evidence": evidence}, ensure_ascii=False
-                ),
-            )
+            for _ in range(2):
+                try:
+                    score = page_review.ask(
+                        PROMPT,
+                        json.dumps(
+                            {"fields": fields, "evidence": evidence}, ensure_ascii=False
+                        ),
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001 - save completed workflow even on scoring failure
+                    score = {"error": type(exc).__name__}
     print(
         path.stem,
         row.get("status"),

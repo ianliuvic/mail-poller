@@ -2,16 +2,17 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
 
 import render_pages as r
-from PIL import Image
 
 
 def make_pdf(path, w=300, h=200, count=1):
@@ -19,8 +20,8 @@ def make_pdf(path, w=300, h=200, count=1):
     refs = ' '.join(f'{3+i} 0 R' for i in range(count))
     objects = ['<< /Type /Catalog /Pages 2 0 R >>',
                f'<< /Type /Pages /Count {count} /Kids [{refs}] >>']
-    objects += [f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] '
-                f'/Contents {count+3} 0 R /Resources << >> >>'] * count
+    objects += [(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] '
+                f'/Contents {count+3} 0 R /Resources << >> >>')] * count
     content = f'1 0 0 rg 0 0 {w} {h} re f\n'
     objects.append(f'<< /Length {len(content)} >>\nstream\n{content}endstream')
     data = '%PDF-1.4\n'
@@ -45,7 +46,7 @@ class Render(unittest.TestCase):
 
     def render(self, *args, code=0):
         p = subprocess.run([sys.executable, str(Path(r.__file__)), self.path, self.out, *args],
-                           timeout=95, capture_output=True)
+                           timeout=95, capture_output=True,check=False)
         self.assertEqual(p.returncode, code, p.stderr[-300:])
         return json.loads((self.out / 'manifest.json').read_text())
 
@@ -104,13 +105,13 @@ class Render(unittest.TestCase):
         manifest = self.out / 'manifest.json'
         self.assertEqual(list(self.out.iterdir()), [manifest])
         self.assertEqual(json.loads(manifest.read_text()),
-                         dict(pages=[], issues=['timeout'], complete=False))
+                         {'pages': [], 'issues': ['timeout'], 'complete': False})
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux seccomp only')
     def test_worker_cannot_open_network_socket(self):
         cmd = ('import render_pages as r, socket; r._limit_resources(); '
                'socket.socket(socket.AF_UNIX).close(); socket.socket(socket.AF_INET)')
-        proc = subprocess.run([sys.executable, '-c', cmd], capture_output=True, timeout=10)
+        proc = subprocess.run([sys.executable, '-c', cmd], capture_output=True, timeout=10,check=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(b'PermissionError', proc.stderr)
 

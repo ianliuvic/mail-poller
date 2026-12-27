@@ -75,7 +75,7 @@ class Office(unittest.TestCase):
         self.assertEqual([r['text'] for r in rows], ['21', '23', 'Original', 'old', 'Reply'])
         self.assertIn('p2 to word/document.xml p3', rows[-1]['location'])
         self.assertIn('parent=7', rows[-1]['location'])
-        self.assertEqual(len(set(r['id'] for r in rows)), 5)
+        self.assertEqual(len({r['id'] for r in rows}), 5)
 
     def test_partial_revision_log(self):
         parts = workbook()
@@ -120,7 +120,7 @@ class Office(unittest.TestCase):
 
 
 class Numbers(unittest.TestCase):
-    row = dict(source_id='file:1!B3', qty=3, unit_price='0.10', amount=Decimal('0.30'), sizes={'S': 1, 'M': '2'})
+    row = {'source_id': 'file:1!B3', 'qty': 3, 'unit_price': '0.10', 'amount': Decimal('0.30'), 'sizes': {'S': 1, 'M': '2'}}  # noqa: RUF012
 
     def test_exact_independent_context(self):
         with localcontext() as ctx:

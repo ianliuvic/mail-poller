@@ -1,6 +1,9 @@
 import base64
 import json
+import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import clean_mail
@@ -13,7 +16,8 @@ from tests.test_deep import item
 from tests.test_pipeline import obj
 
 RAW = b"%PDF-1.7"
-IMG = b"\xff\xd8\xffimage"
+IMG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 10, 10) + bytes(10)
+META = {"page": 1, "canvas": [10, 10], "region": [0, 0, 10, 10], "zoom": 1}
 
 
 def context():
@@ -36,7 +40,7 @@ def answer(refs):
 
 class Pages(unittest.TestCase):
     def test_manifest(self):
-        page = {"id": "page 1", "normal": base64.b64encode(IMG).decode()}
+        page = {**META, "id": "p001-r01-c01", "normal": base64.b64encode(IMG).decode()}
         m = {
             "pages": [page],
             "annotations": [],
@@ -44,7 +48,7 @@ class Pages(unittest.TestCase):
             "issues": [],
             "has_formulas": False,
         }
-        self.assertEqual(rt.validate(m, "pdf")[0], [("page 1", [IMG])])
+        self.assertEqual(rt.validate(m, "pdf")[0], [("p001-r01-c01", [IMG])])
         for change in [
             {"pages": [page, page]},
             {"pages": [dict(page, normal="bad")]},
@@ -74,6 +78,58 @@ class Pages(unittest.TestCase):
             any("socket" in a or "docker.sock" in a or "volume" in a for a in args)
         )
 
+    def test_numeric_source_and_no_upload_on_failure(self):
+        reply = answer([1])
+        reply["rows"] = [
+            {
+                "source_id": 1,
+                "qty": 3,
+                "unit_price": "0.10",
+                "amount": "0.31",
+                "sizes": {"S": 3},
+            }
+        ]
+        with patch.object(pr, "ask", return_value=reply):
+            report = pr.review(
+                context(),
+                "a1",
+                {
+                    "units": [["p1", ["3 x 0.10 = 0.31"]]],
+                    "expected": ["p1"],
+                    "issues": [],
+                },
+            )
+        issue = report["numeric_discrepancies"][0]
+        self.assertEqual(
+            (issue["source_id"], issue["expected"], issue["actual"]),
+            ("a1:1", "0.30", "0.31"),
+        )
+        with (
+            patch.object(
+                rt,
+                "render",
+                return_value=([("p1", [IMG])], [], True, ["renderer_exit"], {}),
+            ),
+            patch.object(deep, "native") as native,
+        ):
+            self.assertIn("renderer_exit", pr.objective(RAW, "xls", 48)["issues"])
+            native.assert_not_called()
+
+    def test_spool_and_output_paths(self):
+        import render_entry
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.object(rt, "SPOOL", root), self.assertRaises(ValueError):
+                rt.check_spool()
+            (root / "link").symlink_to(root / "file")
+            (root / "file").write_bytes(b"ab")
+            for path in ["../file", "link", str(root / "file"), "file"]:
+                with self.assertRaises((ValueError, OSError)):
+                    render_entry.bounded(root, path, 1)
+            with self.assertRaises(OSError):
+                rt.readfile(root / "link", 4)
+
     def test_closed_without_isolation(self):
         ctx = context()
         with (
@@ -100,8 +156,11 @@ class Pages(unittest.TestCase):
     def test_changed_read_keeps_both(self):
         with (
             patch.object(
-                rt, "render", return_value=([("p1", [IMG, IMG + b"2"])], [], False, [])
+                rt,
+                "render",
+                return_value=([("p1", [IMG])], [], False, [], {"p1": META.copy()}),
             ),
+            patch.object(pr, "enlarged", return_value=([IMG + b"2"], [])),
             patch.object(
                 pr, "read_lines", side_effect=[(["OB-1"], False), (["OP-1"], True)]
             ),
@@ -124,12 +183,14 @@ class Pages(unittest.TestCase):
                 rt,
                 "render",
                 return_value=(
-                    [("p1", [IMG, IMG]), ("p2", [IMG + b"b"]), ("p3", [IMG])],
+                    [("p1", [IMG]), ("p2", [IMG + b"b"]), ("p3", [IMG])],
                     [],
                     False,
                     [],
+                    {"p1": META.copy(), "p2": META.copy()},
                 ),
             ),
+            patch.object(pr, "enlarged", return_value=([IMG], [])),
             patch.object(pr, "read_lines", read),
         ):
             data = pr.objective(RAW, "pdf", 4)
@@ -195,7 +256,15 @@ class Pages(unittest.TestCase):
 
         with (
             patch.object(
-                rt, "render", return_value=([("Main p1", [IMG])], notes, True, [])
+                rt,
+                "render",
+                return_value=(
+                    [("Main p1", [IMG])],
+                    notes,
+                    True,
+                    [],
+                    {"Main p1": META.copy()},
+                ),
             ),
             patch.object(deep, "native", fake_native),
             patch.object(deep, "call", return_value={"deleted": False}) as delete,
@@ -214,3 +283,48 @@ class Pages(unittest.TestCase):
         self.assertIn("cleanup_unconfirmed", data["issues"])
         self.assertEqual(data["units"][1], ["note:n1 Main!B5", ["change?"]])
         delete.assert_called_once()
+
+    def test_real_zoom_retiles_selected_page(self):
+        import render_entry
+        import render_pages
+        from tests.test_render_pages import make_pdf
+
+        seen = []
+
+        def convert(cmd, **kwargs):
+            source, out = map(Path, cmd[3:5])
+            zoom = 2 if "--zoom" in cmd else 1
+            rc = render_pages.run(source, out, zoom, 1 if zoom == 2 else None)
+            return Mock(returncode=rc)
+
+        def send(raw, ext, selected=0):
+            with (
+                tempfile.TemporaryDirectory() as td,
+                patch.object(render_entry.subprocess, "run", convert),
+            ):
+                return rt.validate(
+                    render_entry.run(Path(td), ext, raw, selected), ext, selected
+                )
+
+        def read(_, parts):
+            seen.append(
+                [
+                    base64.b64decode(p["image_url"]["url"].split(",")[1])
+                    for p in parts[1:]
+                ]
+            )
+            return ["A"], len(seen) > 1
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(rt, "render", send),
+            patch.object(pr, "read_lines", read),
+        ):
+            f = Path(td) / "a.pdf"
+            make_pdf(f, 600, 800)
+            data = pr.objective(f.read_bytes(), "pdf", 48)
+        self.assertEqual([len(x) for x in seen], [1, 4])
+        self.assertNotIn(seen[0][0], seen[1])
+        self.assertEqual(
+            data["positions"]["p001-r01-c01"]["retry_tiles"][0]["canvas"], [2400, 3200]
+        )

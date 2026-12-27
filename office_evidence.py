@@ -10,7 +10,6 @@ from decimal import Context, Decimal, localcontext
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-
 MiB = 1 << 20
 MAX_INPUT = 16 * MiB
 MAX_PART = 8 * MiB
@@ -155,7 +154,7 @@ class _Package:
                and len(location) <= 2048, 'annotation_limit')
         if not text.strip():
             self.issue('nontext_annotation')
-        items.append(dict(id=f'{kind}:{len(items)+1}', location=location, text=text))
+        items.append({'id': f'{kind}:{len(items)+1}', 'location': location, 'text': text})
 
 
 def _excel(pkg):
@@ -303,7 +302,7 @@ def _word(pkg):
 
 def office_supplement(path):
     """Read one local, staged .xlsx/.docx. Any issue requires coverage review."""
-    out = dict(annotations=[], has_formulas=False, issues=[])
+    out = {'annotations': [], 'has_formulas': False, 'issues': []}
     path = Path(path)
     try:
         ext = path.suffix.lower()
@@ -340,7 +339,7 @@ def check_numbers(rows):
         for index, row in enumerate(rows):
             source = row.get('source_id') if isinstance(row, dict) else None
 
-            def report(code, field, **details):
+            def report(code, field, index=index, source=source, **details):
                 issues.append(dict(row=index, source_id=source, code=code, field=field, **details))
 
             def number(value, field, count=False):

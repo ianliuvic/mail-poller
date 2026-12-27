@@ -244,6 +244,10 @@ def advance(c, m, fp, load, *, pages=False):
                 c, ctx, slot, obj, load, pages=pages, remaining=remaining
             )
             processed = True
+        if sid in saved:
+            report["page_cost"] = saved[sid].get("page_cost", 0) + report.get(
+                "page_cost", 0
+            )
         report.update(account_id=aid, message_id=ctx["message_id"])
         saved[sid] = report
         c.execute(

@@ -11,7 +11,7 @@ Debian packages and public wheels. Update and rebuild for security fixes.
 ## Invocation and isolation contract
 
 The entrypoint `/usr/bin/python3 -B /app/render_entry.py` runs in `/app` as
-65532:65532 with HOME=/tmp. Feed a single ASCII extension without a dot, LF,
+65532:65532 with HOME=/tmp. Feed ASCII `extension:page` (no dot; 0 for normal rendering or 1–80 for a single physical page at zoom 2), LF,
 then the raw bytes on stdin and close it. Read a bounded JSON packet from stdout.
 Use the adapter's `render_transport` limits, which may be lower than renderer
 limits. No host file mounts are required. Example for a synthetic `job.bin`
@@ -43,7 +43,7 @@ are rejected conservatively. Do not run untrusted inputs directly on a host.
 Use a trusted absolute input path ending in `.pdf`, `.doc`, `.docx`, `.ppt`,
 `.pptx`, `.xls` or `.xlsx`. Use one empty private output directory per attempt.
 An existing manifest, symlink or other file in this directory is an error.
-These flags apply to the subprocess, not the stdin protocol. No `large_path`
+The adapter maps a nonzero page number to `--page N --zoom 2` in a new container and output directory. No `large_path`
 is emitted automatically; zoomed output may span multiple tiles per original.
 
 * Exit 0 = at least one PNG. **Check `complete` separately**. Exit 2 = unusable;

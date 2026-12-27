@@ -7,9 +7,17 @@ import socket
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+import time
 
-from render_transport import FORMATS, MAX_INPUT, MAX_WIRE, SOCKET, receive
+from render_transport import (
+    FORMATS,
+    MAX_INPUT,
+    MAX_WIRE,
+    SPOOL,
+    publish,
+    readfile,
+    receive,
+)
 
 
 def command(image, name):
@@ -54,7 +62,11 @@ def command(image, name):
 
 def job(data, image):
     kind, raw = data.split(b"\n", 1)
-    if kind.decode("ascii") not in FORMATS or not 0 < len(raw) <= MAX_INPUT:
+    if (
+        not re.fullmatch(rb"[a-z]+:(?:[0-9]|[1-7][0-9]|80)", kind)
+        or kind.decode("ascii").split(":")[0] not in FORMATS
+        or not 0 < len(raw) <= MAX_INPUT
+    ):
         raise ValueError("input")
     name = "mail-page-" + secrets.token_hex(12)
     # A socket pair bounds output without staging documents in the host filesystem.
@@ -85,32 +97,40 @@ def job(data, image):
 
 
 def main(image):
+    from render_transport import check_spool
+
+    check_spool()
     if sys.platform != "linux" or not os.getuid():
         raise RuntimeError("rootless Linux required")
     command(image, "check")
     os.umask(0o077)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(SOCKET)
-        Path(SOCKET).chmod(0o660)
-        listener.listen(2)
-        try:
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    try:
-                        result = job(receive(conn, MAX_INPUT + 8, 10), image)
-                        conn.settimeout(12)
-                        conn.sendall(result)
-                        del result
-                    except (
-                        OSError,
-                        RuntimeError,
-                        ValueError,
-                        subprocess.SubprocessError,
-                    ):
-                        continue  # no provider or document output in logs
-        finally:
-            Path(SOCKET).unlink(missing_ok=True)
+    while True:
+        for path in SPOOL.iterdir():
+            if not re.fullmatch(
+                "[0-9a-f]{48}\\.(in|out|working|writing|sending)", path.name
+            ):
+                continue
+            try:
+                if time.time() - path.lstat().st_mtime > 150:
+                    path.unlink()
+                    continue
+                if path.suffix != ".in":
+                    continue
+                working = path.with_suffix(".working")
+                path.rename(working)
+                try:
+                    response = job(readfile(working, MAX_INPUT + 8), image)
+                except (ValueError, RuntimeError, subprocess.SubprocessError, OSError):
+                    response = b"{}"
+                finally:
+                    working.unlink(missing_ok=True)
+                publish(
+                    path.with_suffix(".sending"), path.with_suffix(".out"), response
+                )
+                del response
+            except OSError:
+                continue
+        time.sleep(0.1)
 
 
 if __name__ == "__main__":
