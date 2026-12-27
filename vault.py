@@ -295,6 +295,9 @@ class Vault:
                         state = self.screen(c, m)
                     elif stage == "archive":
                         objects = src.archive(self.adapter, self.cfg["r2"], m["item"])
+                        if any(obj.get("error") for obj in objects):
+                            state = "review"
+                            error = "PartialArchive"
                         c.execute(
                             "UPDATE messages SET objects=%s WHERE id=%s",
                             (Jsonb(objects), m["id"]),
@@ -362,11 +365,17 @@ class Vault:
                 # A failed archive still permits a body-only report. If repaired,
                 # re-evaluate the new object manifest without touching delivery.
                 self.enqueue(c, m["id"], "deep")
-                if state == "done":
+                if state == "done" or error == "PartialArchive":
                     c.execute(
                         "UPDATE jobs SET state='pending',attempts=0,due=now(),error=NULL WHERE message=%s AND stage='deep' AND state IN ('done','review')",
                         (m["id"],),
                     )
+            if state == "continue":
+                c.execute(
+                    "UPDATE jobs SET due=now(),attempts=0,error=NULL WHERE message=%s AND stage='deep'",
+                    (m["id"],),
+                )
+                return True
             c.execute(
                 """UPDATE jobs SET state=%s,error=%s,attempts=attempts+1,due=now()+%s*interval '1 second'
                 WHERE message=%s AND stage=%s""",
@@ -419,6 +428,8 @@ def cli():
     sub.add_parser("status")
     sub.add_parser("review")
     sub.add_parser("deep-search")
+    detail = sub.add_parser("attachment-results")
+    detail.add_argument("message", type=int)
     s = sub.add_parser("search")
     s.add_argument("--thread", action="store_true")
     b = sub.add_parser("backfill")
@@ -451,6 +462,17 @@ def cli():
                         ).fetchall()
                     )
                 )
+            elif args.cmd == "attachment-results":
+                print(
+                    json.dumps(
+                        c.execute(
+                            """SELECT a.attachment_id,a.version,a.fingerprint,a.report FROM attachment_results a
+                    JOIN messages m ON a.message=m.id AND m.owner_id=a.owner_id
+                    WHERE a.owner_id=%s AND a.message=%s ORDER BY a.updated""",
+                            (v.aid, args.message),
+                        ).fetchall()
+                    )
+                )
             elif args.cmd == "deep-search":
                 query = input().strip()
                 if not query:
@@ -467,12 +489,17 @@ def cli():
                     )
                 )
             elif args.cmd == "retry":
-                print(
+                changed = c.execute(
+                    "UPDATE jobs SET state='pending',due=now(),attempts=0 WHERE message=%s AND stage=%s AND state='review'",
+                    (args.message, args.stage),
+                ).rowcount
+                if changed and args.stage == "deep":
                     c.execute(
-                        "UPDATE jobs SET state='pending',due=now(),attempts=0 WHERE message=%s AND stage=%s AND state='review'",
-                        (args.message, args.stage),
-                    ).rowcount
-                )
+                        """UPDATE attachment_results SET report=jsonb_set(report,'{retry}','true'::jsonb)
+                        WHERE message=%s AND owner_id=%s AND report->>'status' IN ('failed','partial')""",
+                        (args.message, v.aid),
+                    )
+                print(changed)
             else:
                 query = input().strip()
                 if not query:

@@ -18,6 +18,7 @@ def main():
         ("trial_b", "b"),
         ("deep_trial", "a"),
         ("clean_trial", "a"),
+        ("pipeline_trial", "a"),
     ]:
         with psycopg.connect(pg.get_uri(), autocommit=True) as admin:
             for stmt in [

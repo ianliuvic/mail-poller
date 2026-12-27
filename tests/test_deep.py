@@ -212,7 +212,14 @@ class Durable(unittest.TestCase):
                 "TimeoutError",
             )
             c.execute("UPDATE jobs SET due=now() WHERE stage='deep'")
-        with patch.object(deep, "call", return_value=response()) as model:
+        from tests.test_mail_synthesis import claim
+        from tests.test_mail_synthesis import model as synthesis
+
+        with patch.object(
+            deep,
+            "call",
+            synthesis([claim(("body", "K14"), field="style", value="K14")]),
+        ) as model:
             self.assertTrue(v.work("deep"))
             with v.db() as c:
                 c.execute(

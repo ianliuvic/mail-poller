@@ -303,12 +303,24 @@ def archive(adapter, cfg, item):
     objects = [store(cfg, adapter.id, raw, "eml")]
     msg = BytesParser(policy=email.policy.default).parsebytes(raw)
     for meta in item["attachments"]:
-        part = msg
-        for n in meta["section"].split("."):
-            if part.is_multipart():
-                part = part.get_payload(int(n) - 1)
-        data = part.get_payload(decode=True)
-        if data is None or len(data) > 12 * 1024**2:
-            raise Review("attachment-limit-or-nested")
-        objects.append(store(cfg, adapter.id, data, "quarantine"))
+        try:
+            part = msg
+            for n in meta["section"].split("."):
+                if part.is_multipart():
+                    part = part.get_payload(int(n) - 1)
+            data = part.get_payload(decode=True)
+            if data is None or len(data) > 12 * 1024**2 or part.defects:
+                raise Review("attachment-limit-or-nested")
+            objects.append(store(cfg, adapter.id, data, "quarantine"))
+        except Exception as exc:  # Preserve verified siblings and EML.
+            if "clean" not in item:
+                raise
+            objects.append(
+                {
+                    "error": "invalid_or_oversize"
+                    if isinstance(exc, Review)
+                    else "archive_failure",
+                    "section": meta["section"],
+                }
+            )
     return objects

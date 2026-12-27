@@ -14,6 +14,7 @@ from tests.test_vault import RESULT, fake
 def reply(segments=None, basis=None, needs=False):
     data = {
         **RESULT,
+        "attachment_instructions": [],
         "context_ids": [],
         "segments": segments if segments is not None else [[1, 1, "new", "sender", 0]],
         "basis": [1] if basis is None else basis,

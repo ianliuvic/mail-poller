@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 import deep
 from vault_source import Review
 
-VERSION = "segments-1"
+VERSION = "segments-2"
 MODEL = "deepseek-flash"
 LIMIT = 96000
 ROLES = {
@@ -35,6 +35,10 @@ For mixed lines e.g. id 1 "Q: Size? A: M" use [[1,1,"history","other",0,"Q: Size
 
 SYSTEM += """
 Also return context_ids, a JSON array of at most 12 distinct history or forward line ids necessary for the current task, even when no direct answer link exists. For a revised quantity include only the single immediately relevant previous quantity line (not every older quantity), for a request to review a forward include the relevant forwarded request. Never include a signature or disclaimer. Use [] if none. plain_original and html_body are the exact originals of numbered rows, do not label them twice."""
+
+
+SYSTEM += """
+Return attachment_instructions as an array of objects {"attachment_id":"a1","line":1,"quote":"literal current instruction"}. Attachments are numbered a1,a2,... in manifest order. Cite exact new/answer substrings only. Include explicit scope, changes, exclusions and purpose for each relevant attachment, including common instructions across multiple files. Never infer instructions from filenames, previous mail or forwarded text. Use [] if none. For an inline answer use role answer and link its question."""
 
 
 class Nodes(HTMLParser):
@@ -218,6 +222,25 @@ def validate(result, rows, parent):
         or any(type(i) != int or i not in current for i in basis)
     ):
         raise ValueError("unsupported summary")
+    instructions = result.get("attachment_instructions", [])
+    if not isinstance(instructions, list) or len(instructions) > 128:
+        raise ValueError("instructions")
+    for entry in instructions:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"attachment_id", "line", "quote"}
+            or type(entry["line"]) != int
+            or not isinstance(entry["quote"], str)
+            or not entry["quote"].strip()
+            or len(entry["quote"]) > 500
+            or not any(
+                s["id"] == entry["line"]
+                and s["role"] in ("new", "answer")
+                and entry["quote"] in s["text"]
+                for s in out
+            )
+        ):
+            raise ValueError("instruction source")
     return out
 
 
@@ -266,6 +289,12 @@ def classify(item, lookup):
             raise ValueError("incomplete")
         result = json.loads(choice["message"]["content"])
         segments = validate(result, rows, parent)
+        targets = {f"a{i}" for i in range(1, len(item.get("attachments", [])) + 1)}
+        if (targets and "attachment_instructions" not in result) or any(
+            x["attachment_id"] not in targets
+            for x in result.get("attachment_instructions", [])
+        ):
+            raise ValueError("instruction target")
         if attempt or not result["needs_parent"]:
             break
         parent = lookup()
@@ -297,6 +326,7 @@ def classify(item, lookup):
         "state": "review" if review else "complete",
         "segments": segments,
         "basis": result["basis"],
+        "attachment_instructions": result.get("attachment_instructions", []),
         "context_ids": result["context_ids"],
         "input_hash": digest(data),
     }
