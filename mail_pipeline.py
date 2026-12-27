@@ -197,6 +197,87 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
     }
 
 
+def annotation_sources(ctx, saved):
+    """Derive report sources only from a scope-bound renderer snapshot."""
+    import page_review
+    import render_transport
+
+    sources = []
+    for slot in ctx["attachments"]:
+        sid = slot["attachment_id"]
+        row = saved[sid]
+        if row.get("reading_version") != page_review.VERSION:
+            if "annotation_checksum" in row or any(
+                str(f.get("location", "")).startswith("note:")
+                for f in row.get("facts", [])
+                if isinstance(f, dict)
+            ):
+                raise Review("unexpected annotation source")
+            continue
+        scope = [ctx["account_id"], ctx["message_id"], sid, slot["sha256"]]
+        if scope != [
+            row[k] for k in ("account_id", "message_id", "attachment_id", "sha256")
+        ]:
+            raise Review("annotation scope")
+        try:
+            (snapshot,) = row["objective_readings"]
+            notes = snapshot["annotations"]
+            render_transport.validate_notes(notes, deep.extension(slot))
+            if row["annotation_checksum"] != clean_mail.digest([*scope, notes]):
+                raise Review("annotation checksum")
+            locations = {}
+            for note in notes:
+                ident = note["id"]
+                location = "note:" + ident + " " + note["location"]
+                locations[location] = note["text"].splitlines()
+                sources.append(
+                    {
+                        "source_id": sid + ":" + ident,
+                        "source_key": clean_mail.digest(
+                            [*scope, ident, note["location"], note["text"]]
+                        ),
+                        "attachment_id": sid,
+                        "sha256": slot["sha256"],
+                        "annotation_id": ident,
+                        "kind": ident.split(":")[0],
+                        "location": note["location"],
+                        "text": note["text"],
+                        "source_check": "snapshot_matched",
+                        "business_status": "needs_review",
+                    }
+                )
+            for fact in row["facts"]:
+                loc = fact["location"]
+                if loc.startswith("note:") and (
+                    fact["source_id"] != sid
+                    or fact["quote"] not in locations.get(loc, [])
+                    or fact["value"] != fact["quote"]
+                ):
+                    raise Review("annotation mismatch")
+        except (ValueError, TypeError, KeyError, AttributeError, deep.Refused) as exc:
+            raise Review("annotation schema") from exc
+    return sources
+
+
+def finalize_annotations(report, sources):
+    """Exact citations are distinct from approval or semantic verification."""
+    cited = {
+        (span["id"], span["location"], span["quote"])
+        for fact in report["facts"]
+        for span in fact["evidence"]
+    }
+    report["annotations"] = []
+    for source in sources:
+        loc = "note:" + source["annotation_id"] + " " + source["location"]
+        matched = (source["attachment_id"], loc, source["text"]) in cited
+        report["annotations"].append({**source, "exact_citation": matched})
+    if sources:
+        report["issues"].append("annotation_review")
+        report["state"] = "partial"
+        for fact in report["facts"]:
+            fact["uncertain"] = True
+
+
 def advance(c, m, fp, load, *, pages=False):
     item = m["item"]
     objects = m["objects"] or []
@@ -258,6 +339,7 @@ def advance(c, m, fp, load, *, pages=False):
         )
     if processed:
         return None
+    annotations = annotation_sources(ctx, saved)
     ctx["attachments"] = [
         {k: x for k, x in saved[sid].items() if k != "objective_readings"}
         for sid in expected
@@ -268,6 +350,7 @@ def advance(c, m, fp, load, *, pages=False):
         )
     except (ValueError, KeyError, TypeError) as exc:
         raise Review("synthesis scope") from exc
+    finalize_annotations(report, annotations)
     report.update(
         attachments=ctx["attachments"],
         cleanup_confirmed=all(r["cleanup_confirmed"] for r in ctx["attachments"]),

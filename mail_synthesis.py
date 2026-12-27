@@ -13,7 +13,7 @@ import urllib.error
 from collections import Counter
 
 MODEL = "deepseek-flash"
-VERSION = "synthesis-2"
+VERSION = "synthesis-3"
 MAX_BYTES = 128000
 FIELDS = (
     "intent",
@@ -69,6 +69,10 @@ IMPORTANT: To avoid transcription errors use the following preferred pointer for
 
 
 SYSTEM += """ Each fact must contain the boolean uncertain. A file explicitly used for measurement is current even if the old tech pack is reference only. Always include every supplied measurement row with its size, units and values as a size fact, with the header ref, row ref and exact current body instruction. If per-file usage disagrees with the current instruction, flag the discrepancy in a conflict and never silently adopt an old requirement."""
+
+
+SYSTEM += """
+For EVERY fact except background, include a literal current body substring or a linked current answer with its question, even for conflicts and missing information. An attachment ref by itself cannot establish a current request. If the body merely asks for review, report document-only observations as uncertain background. Include each note:comment, note:threadedComment and note:revision separately as uncertain background using its own exact file ref, keeping original numbers, units, codes and revision directions. Use the exact note text as value; keep source IDs, ref numbers, page numbers and locations out of the value. Never infer approval from notes. Include literal native formulas and marginal identifiers as background when available. Do not guess an identifier's role."""
 
 
 def _text(value, limit=240):
@@ -168,6 +172,8 @@ def _file(row, slot):
 
 def _resolve(span, lookup, texts):
     sid = span["id"]
+    if "source_id" in span and span["source_id"] != sid:
+        raise ValueError("pointer mismatch")
     if "ref" in span:
         ref = span["ref"]
         if type(ref) != int or not 1 <= ref <= len(lookup.get(sid, [])):
@@ -229,6 +235,18 @@ def _fact(row, texts, files, sender):
     for sid in ids:
         if sid.startswith("answer:") and "question:" + sid[7:] not in ids:
             raise ValueError("unlinked answer")
+    if any(r["location"].startswith("note:") for r in refs):
+        # A translated summary cannot introduce numeric literals absent from
+        # the cited quotes. Position labels and uncited rows do not count.
+        def numbers(text):
+            return set(
+                re.findall(r"(?<![A-Za-z])[-+−]?\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*", text)
+            )
+
+        if not numbers(row["value"]) <= set().union(
+            *(numbers(r["quote"]) for r in refs)
+        ):
+            raise ValueError("unsupported note number")
     uncertain = (
         row["uncertain"]
         or speaker == "unknown"
@@ -278,6 +296,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         "facts": [],
         "issues": issues,
         "rejected_facts": 0,
+        "rejection_reasons": {},
         "usage": {},
     }
     data = {"direction": direction, "attachments": [], "unavailable": []}
@@ -394,8 +413,24 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
             for span in row["evidence"]:
                 _resolve(span, lookup, data["texts"])
             out["facts"].append(_fact(row, data["texts"], covered_files, sender))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as exc:
             out["rejected_facts"] += 1
+            reason = str(exc) if isinstance(exc, ValueError) else "schema"
+            if reason not in {
+                "bad pointer",
+                "pointer mismatch",
+                "text mismatch",
+                "fact",
+                "citation",
+                "conflict",
+                "no current evidence",
+                "speaker",
+                "unlinked answer",
+                "unsupported note number",
+            }:
+                reason = "schema"
+            reasons = out["rejection_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + 1
     if not out["facts"]:
         issues.append("no_supported_facts")
     if any(f["field"] == "conflict" for f in out["facts"]):

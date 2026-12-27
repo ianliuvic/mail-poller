@@ -2,7 +2,13 @@
 
 [Linux 隔离验证、合成盲测与限制](VISUAL_TRIAL.md)
 
-仅适用于已授权的 [深度任务](DEEP.md)。每账号配置需依次明确启用 `clean_enabled`、`deep_enabled`、`page_enabled`（布尔值 true）。配置缺失、隔离服务不存在、文件校验失败、渲染或补充材料异常时保留缺项并进入复核，不把失败的 Office、PDF 转交原生整件解析。新规则使用 `pipeline-4` 和独立的 `page_review.VERSION`；更改渲染、批注、提示或证据规则都应提升版本。沿用 `deep.sql` 的表；不自动扫描历史数据。
+仅适用于已授权的 [深度任务](DEEP.md)。每账号配置需依次明确启用 `clean_enabled`、`deep_enabled`、`page_enabled`（布尔值 true）。配置缺失、隔离服务不存在、文件校验失败、渲染或补充材料异常时保留缺项并进入复核，不把失败的 Office、PDF 转交原生整件解析。新规则使用 `pipeline-5`、`page-2`、`synthesis-3`；更改渲染、批注、提示或证据规则都应提升版本。沿用 `deep.sql` 的表；不自动扫描历史数据。
+
+## 最终报告中的批注与修订
+
+`deep-search` 可按 `deep_results.report.annotations` 中的原文片段、位置或 `source_key` 检索。每项保留 `text` 原文（含换行）、`kind`、`location`（含修订方向）、附件编号和摘要。`source_id` 如 `a1:revision:2` 在本封内定位；跨邮件使用 `source_key`，由账号、邮件键、附件编号、文件摘要、批注编号、位置和原文确定。摘要用于检查一致性，不能验证作者身份。清单从通过传输校验的渲染快照生成，不依赖模型选中、摘要是否提及、单行长度或综合上下文预算。仅限渲染器实际返回且通过限额的对象；原始文档未读取的内容无法复原。
+
+`source_check=snapshot_matched` 表示核对了作用域和快照校验和，`exact_citation` 表示至少一条通过校验的综合事实完整引用该对象的原文、附件和位置。两者均不证明业务含义正确。`business_status=needs_review` 表示尚需人工确认，含批注或修订的邮件保持 `partial`，不得自动采用建议或接受修订。`facts` 与 `annotations` 分列；拒绝的候选只记录 `rejection_reasons` 分类计数，不保留未验证的候选内容。涉及批注的结论另查其数字是否见于所引原文；无法据此判断单位、角色、数字对应关系或审批状态。旧版本结果不自动补写。
 
 ## 安全边界
 

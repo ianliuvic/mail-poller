@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 import vault_source as src
 
 MODEL = "deepseek-flash"
-VERSION = "pipeline-4"
+VERSION = "pipeline-5"
 FILE_VERSION = "transcript-2"
 MAX_FILE = 4 * 1024 * 1024
 MAX_TOTAL = 8 * 1024 * 1024

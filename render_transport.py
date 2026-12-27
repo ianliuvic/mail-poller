@@ -146,6 +146,20 @@ def validate(packet, ext, selected=0):
         ):
             issues.append("tile_gap")
     notes = packet["annotations"]
+    validate_notes(notes, ext, selected)
+    if (
+        type(packet.get("has_formulas")) is not bool
+        or ext == "pdf"
+        and (notes or packet["has_formulas"])
+    ):
+        raise ValueError("supplement")
+    if not packet["complete"] or not pages:
+        issues.append("render_incomplete")
+    return pages, notes, packet["has_formulas"], issues, meta
+
+
+def validate_notes(notes, ext, selected=0):
+    seen = set()
     if (
         not isinstance(notes, list)
         or len(notes) > 64
@@ -171,15 +185,6 @@ def validate(packet, ext, selected=0):
         ):
             raise ValueError("duplicate id")
         seen.add(note["id"])
-    if (
-        type(packet.get("has_formulas")) is not bool
-        or ext == "pdf"
-        and (notes or packet["has_formulas"])
-    ):
-        raise ValueError("supplement")
-    if not packet["complete"] or not pages:
-        issues.append("render_incomplete")
-    return pages, notes, packet["has_formulas"], issues, meta
 
 
 def readfile(path, limit):

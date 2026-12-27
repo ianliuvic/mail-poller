@@ -55,6 +55,17 @@ class Vault:
             raise PermissionError("database owner")
         return c
 
+    def deep_search(self, c, query):
+        if not query.strip():
+            raise ValueError("empty")
+        return c.execute(
+            """SELECT d.message,m.folder,m.epoch,m.uid,d.version,d.model,d.state,d.report
+            FROM deep_results d JOIN messages m ON m.id=d.message AND m.owner_id=d.owner_id
+            WHERE d.owner_id=%s AND strpos(lower(d.report::text),lower(%s))>0
+            ORDER BY d.updated DESC LIMIT 25""",
+            (self.aid, query),
+        ).fetchall()
+
     def enqueue(self, c, mid, stage):
         c.execute(
             "INSERT INTO jobs(message,stage) VALUES (%s,%s) ON CONFLICT DO NOTHING",
@@ -475,19 +486,7 @@ def cli():
                 )
             elif args.cmd == "deep-search":
                 query = input().strip()
-                if not query:
-                    raise ValueError("empty")
-                print(
-                    json.dumps(
-                        c.execute(
-                            """SELECT d.message,m.folder,m.epoch,m.uid,d.version,d.model,d.state,d.report
-                    FROM deep_results d JOIN messages m ON m.id=d.message AND m.owner_id=d.owner_id
-                    WHERE d.owner_id=%s AND strpos(lower(d.report::text),lower(%s))>0
-                    ORDER BY d.updated DESC LIMIT 25""",
-                            (v.aid, query),
-                        ).fetchall()
-                    )
-                )
+                print(json.dumps(v.deep_search(c, query)))
             elif args.cmd == "retry":
                 changed = c.execute(
                     "UPDATE jobs SET state='pending',due=now(),attempts=0 WHERE message=%s AND stage=%s AND state='review'",
