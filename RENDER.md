@@ -1,34 +1,34 @@
 # Offline page rendering
 
 One Linux container per file. No OCR, model calls, mail access, or credentials.
-Build with BuildKit in a **minimal context** containing `Dockerfile.render`,
-`requirements-render.txt`, `render_pages.py` and `tests/test_render_pages.py`.
-`docker build -f Dockerfile.render -t mail-render:local .` runs offline tests
+Build with rootless Podman in a **minimal context** containing `Dockerfile.render`,
+`requirements-render.txt`, `render_pages.py`, `render_entry.py`, `render_transport.py`,
+`office_evidence.py` at the project root and `tests/test_render_pages.py`.
+`podman build -f Dockerfile.render -t localhost/mail-render:local .` runs offline tests
 including LibreOffice round trips for all six Office formats. The build needs
 Debian packages and public wheels. Update and rebuild for security fixes.
 
 ## Invocation and isolation contract
 
-`python render_pages.py INPUT OUTPUT_DIR [--page N] [--zoom 1|2]`
-
-Use a trusted absolute input path ending in `.pdf`, `.doc`, `.docx`, `.ppt`,
-`.pptx`, `.xls` or `.xlsx`. Use one empty private output directory per attempt.
-An existing manifest, symlink or other file in this directory is an error.
-The container entrypoint already includes `python render_pages.py`:
+The entrypoint `/usr/bin/python3 -B /app/render_entry.py` runs in `/app` as
+65532:65532 with HOME=/tmp. Feed a single ASCII extension without a dot, LF,
+then the raw bytes on stdin and close it. Read a bounded JSON packet from stdout.
+Use the adapter's `render_transport` limits, which may be lower than renderer
+limits. No host file mounts are required. Example for a synthetic `job.bin`
+already encoded using this framing:
 
 ```sh
-docker run --rm --network none --read-only --user 65534:65534 \
-  --cap-drop ALL --security-opt no-new-privileges --pids-limit 80 \
-  --memory 1g --memory-swap 1g --cpus 1 --ulimit nofile=256:256 \
-  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777 \
-  --mount type=bind,src=/private/job/source.xlsx,dst=/in/source.xlsx,readonly \
-  --mount type=bind,src=/private/job/out,dst=/out \
-  mail-render:local /in/source.xlsx /out
+podman run --rm -i --pull=never --network none --read-only --user 65532:65532 \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 96 \
+  --memory 1g --memory-swap 1g --cpus 1.5 --ulimit nofile=512:512 \
+  --timeout=115 --log-driver=none --http-proxy=false --read-only-tmpfs=false \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777 \
+  localhost/mail-render:local <job.bin >packet.json
 ```
 
-The caller must provide these restrictions, a readable input file, writable
-**quota-limited** output (e.g. 96 MiB, UID 65534), and a hard container deadline
-(e.g. 100 s, kill/remove the container on expiry). Never mount the Docker socket,
+The caller must provide these restrictions, delegated cgroup v2 limits, bounded
+I/O and a hard container deadline (kill/remove the container on expiry).
+Never mount the Docker socket,
 host home, other jobs, application code, secrets or shared caches. Keep default
 container seccomp enabled. Linux adds a worker seccomp filter allowing Unix sockets
 only and blocking io_uring setup. LibreOffice uses a fresh profile and random
@@ -36,7 +36,15 @@ local UNO pipe, no macros, active content or link updates. External OOXML
 relationships (even ordinary hyperlinks), macro-enabled and embedded packages
 are rejected conservatively. Do not run untrusted inputs directly on a host.
 
-## Adapter contract
+## Internal renderer contract (inside the container)
+
+`/usr/bin/python3 -B /app/render_pages.py INPUT OUTPUT_DIR [--page N] [--zoom 1|2]`
+
+Use a trusted absolute input path ending in `.pdf`, `.doc`, `.docx`, `.ppt`,
+`.pptx`, `.xls` or `.xlsx`. Use one empty private output directory per attempt.
+An existing manifest, symlink or other file in this directory is an error.
+These flags apply to the subprocess, not the stdin protocol. No `large_path`
+is emitted automatically; zoomed output may span multiple tiles per original.
 
 * Exit 0 = at least one PNG. **Check `complete` separately**. Exit 2 = unusable;
   missing/malformed manifest, missing PNG, timeout or any nonzero exit must fail
