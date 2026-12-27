@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim AS base
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-uno python3-venv libseccomp2 \
+    libreoffice-writer libreoffice-impress libreoffice-calc \
+    fonts-noto-cjk fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/render
+COPY requirements-render.txt ./
+RUN python3 -m venv --system-site-packages /opt/venv && \
+    /opt/venv/bin/pip install --only-binary=:all: --no-cache-dir -r requirements-render.txt
+ENV PATH=/opt/venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8 HOME=/tmp
+COPY render_pages.py ./
+USER 65534:65534
+FROM base AS verify
+COPY tests/test_render_pages.py ./tests/
+RUN --network=none RENDER_OFFICE_TEST=1 python -m unittest discover -s tests -p test_render_pages.py && touch /tmp/verified
+FROM base
+COPY --from=verify /tmp/verified /opt/render/verified
+ENTRYPOINT ["python", "render_pages.py"]
