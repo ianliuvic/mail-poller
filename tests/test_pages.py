@@ -78,6 +78,33 @@ class Pages(unittest.TestCase):
             any("socket" in a or "docker.sock" in a or "volume" in a for a in args)
         )
 
+    def test_revision_direction_and_note_scope(self):
+        notes = [
+            {
+                "id": f"revision:{n}",
+                "location": f"word/document.xml p3 {tag} id={n}",
+                "text": text,
+            }
+            for n, (tag, text) in enumerate([("del", "21"), ("ins", "23")], 1)
+        ]
+        m = {
+            "complete": True,
+            "issues": [],
+            "pages": [
+                {**META, "id": "p001-r01-c01", "normal": base64.b64encode(IMG).decode()}
+            ],
+            "annotations": notes,
+            "has_formulas": False,
+        }
+        self.assertEqual(rt.validate(m, "docx")[1], notes)
+        for ext, change in [
+            ("pptx", {}),
+            ("docx", {"kind": "ins"}),
+            ("docx", {"id": "invalid:1"}),
+        ]:
+            with self.assertRaises(ValueError):
+                rt.validate({**m, "annotations": [{**notes[0], **change}]}, ext)
+
     def test_numeric_source_and_no_upload_on_failure(self):
         reply = answer([1])
         reply["rows"] = [

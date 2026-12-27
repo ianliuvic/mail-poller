@@ -153,11 +153,22 @@ def validate(packet, ext, selected=0):
     ):
         raise ValueError("annotations")
     for note in notes:
-        for k, n in [("id", 64), ("location", 120), ("text", 8000)]:
+        if (
+            ext not in ("docx", "xlsx")
+            or selected
+            or set(note) != {"id", "location", "text"}
+        ):
+            raise ValueError("note source")
+        for k, n in [("id", 64), ("location", 200), ("text", 8000)]:
             s = note[k]
             if not isinstance(s, str) or not s.strip() or len(s) > n or "\0" in s:
                 raise ValueError("annotation")
-        if note["id"] in seen:
+        if (
+            not re.fullmatch(
+                r"(?:comment|threadedComment|revision):[1-9][0-9]{0,3}", note["id"]
+            )
+            or note["id"] in seen
+        ):
             raise ValueError("duplicate id")
         seen.add(note["id"])
     if (

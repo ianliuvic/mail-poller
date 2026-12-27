@@ -37,6 +37,7 @@ NOTES = (
     RULE
     + """Read independent structured Office notes. Return {"lines":["ID location: verbatim content"],"complete":true,"retry":false}.
 Copy every ID and location and literal text. Keep proposals distinct from approved requirements, insertions distinct from deletions.
+The ID prefix is comment, threadedComment or revision. For Word revisions read ins/del/moveFrom/moveTo in location.
 Each line <=220 characters. Mark complete false on omissions or uncertainty."""
 )
 REVIEW = (

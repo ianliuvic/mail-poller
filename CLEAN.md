@@ -19,6 +19,6 @@
 
 ## 合成验证
 
-`uv run --no-project --with pgserver --with-requirements requirements.txt python -m tests.isolated_pg` 创建临时本机 PostgreSQL，运行模拟回归，通知和邮箱均替身。另行授权后，可用环境变量注入官方测试密钥执行 `python -m tests.synthetic_clean` 和 `python -m tests.synthetic_files`（后者也需 pgserver）；仅发送内置合成内容，会产生模型和文件识别费用。
+`uv run --no-project --with pgserver --with-requirements requirements.txt --with-requirements requirements-render.txt python -m tests.isolated_pg` 创建临时本机 PostgreSQL，运行模拟回归，通知和邮箱均替身。另行授权后，可用环境变量注入官方测试密钥执行 `python -m tests.synthetic_clean` 和 `python -m tests.synthetic_files`（后者也需 pgserver）；仅发送内置合成内容，会产生模型和文件识别费用。
 
 集成验收使用 `uv run --no-project --with pgserver --with-requirements requirements.txt python -m tests.synthetic_pipeline`，需要另行授权官方 API 费用。此脚本只处理内置合成信件，独立数据库和内存文件替身，不运行通知、跟进或草稿。详见 [验收记录](SYNTHETIC.md)。

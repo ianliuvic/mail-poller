@@ -59,9 +59,20 @@ def compare(kit, dest):
             marks[status] += 1
             if status == "hit" and valid:
                 marks["pointer"] += 1
-            if "批注" in name:
-                marks["note_hit"] += status == "hit"
             quote = refs[ref - 1] if valid else {}
+            if name in answers and target is None:
+                marks["negative_empty"] += status == "empty"
+            if target is not None:
+                for prefix, label, kinds in [
+                    ("批注", "note", ("note:comment:", "note:threadedComment:")),
+                    ("修订", "revision", ("note:revision:",)),
+                ]:
+                    if name.startswith(prefix):
+                        marks[label + "_" + status] += 1
+                        if status == "hit" and quote.get("location", "").startswith(
+                            kinds
+                        ):
+                            marks[label + "_pointer"] += 1
             results.append(
                 [
                     k,

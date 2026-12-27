@@ -1,4 +1,4 @@
-"""uv run --no-project --with pgserver --with-requirements requirements.txt python -m tests.isolated_pg"""
+"""uv run --no-project --with pgserver --with-requirements requirements.txt --with-requirements requirements-render.txt python -m tests.isolated_pg"""
 
 import json
 import os
