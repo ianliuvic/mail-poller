@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+import clean_mail
 import mailai
 import providers
 import vault_source as src
@@ -27,6 +28,9 @@ class Vault:
         self.account = adapter.account
         self.cfg = cfg or json.loads(config_path().read_text())
         self.deep_enabled = self.cfg.get("deep_enabled") is True
+        self.clean_enabled = self.cfg.get("clean_enabled") is True
+        if self.deep_enabled and not self.clean_enabled:
+            raise ValueError("deep requires cleaning")
         if self.cfg["owner"] != self.aid:
             raise PermissionError("owner")
         if self.cfg["r2"] and self.cfg["r2"].get("owner") != self.aid:
@@ -141,26 +145,75 @@ class Vault:
             (
                 header,
                 Jsonb(item),
-                src.fingerprint(item),
-                mailai.DEEPSEEK_MODEL,
-                src.RULE,
+                clean_mail.digest(item)
+                if self.clean_enabled
+                else src.fingerprint(item),
+                clean_mail.MODEL if self.clean_enabled else mailai.DEEPSEEK_MODEL,
+                clean_mail.VERSION if self.clean_enabled else src.RULE,
                 m["id"],
             ),
         )
         if m["live"]:
             self.enqueue(c, m["id"], "screen")
-            if m["direction"] == "received":
+            if m["direction"] == "received" and not self.clean_enabled:
                 self.enqueue(c, m["id"], "followup")
+
+    def save_clean(self, c, m, report):
+        c.execute(
+            """INSERT INTO clean_results(owner_id,message,version,model,report)
+          VALUES (%s,%s,%s,%s,%s) ON CONFLICT(message,version) DO UPDATE SET
+          report=excluded.report,model=excluded.model,updated=now()""",
+            (self.aid, m["id"], clean_mail.VERSION, clean_mail.MODEL, Jsonb(report)),
+        )
+
+    def verified(self, m):
+        item = m["item"] or {}
+        return (
+            m["folder"] in self.folders
+            and item.get("account_id") == self.aid
+            and item.get("key") == self.adapter.key(m["folder"], m["epoch"], m["uid"])
+            and item.get("direction") == m["direction"]
+            and (item.get("folder"), item.get("uidvalidity"), item.get("uid"))
+            == (m["folder"], m["epoch"], m["uid"])
+        )
 
     def screen(self, c, m):
         item = m["item"]
-        fp = src.fingerprint(item)
-        cached = c.execute(
-            "SELECT result FROM messages WHERE fingerprint=%s AND result IS NOT NULL AND disposition!='review' ORDER BY id LIMIT 1",
-            (fp,),
-        ).fetchone()
-        result = cached["result"] if cached else src.classify(item)
-        action = src.assess(result, item)
+        if not self.clean_enabled and (
+            "clean" in item or m["rules"] == clean_mail.VERSION
+        ):
+            raise src.Review("clean disabled")
+        if self.clean_enabled:
+            if not self.verified(m):
+                raise src.Review("scope")
+            result, report = clean_mail.classify(
+                item, lambda: clean_mail.parent_context(c, item)
+            )
+            fp = report["input_hash"]
+            action = src.assess(result, item)
+            if report["state"] != "complete":
+                action = "review"
+                result["reason"] = "正文归属或上下文待复核"
+            if action == "metadata":
+                report = {"state": "metadata", "input_hash": fp}
+            else:
+                item = {**item, "clean": report}
+            self.save_clean(c, m, report)
+            if (
+                m["live"]
+                and m["direction"] == "received"
+                and action == "archive"
+                and report["state"] == "complete"
+            ):
+                self.enqueue(c, m["id"], "followup")
+        else:
+            fp = src.fingerprint(item)
+            cached = c.execute(
+                "SELECT result FROM messages WHERE fingerprint=%s AND result IS NOT NULL AND disposition!='review' ORDER BY id LIMIT 1",
+                (fp,),
+            ).fetchone()
+            result = cached["result"] if cached else src.classify(item)
+            action = src.assess(result, item)
         if action == "metadata":
             item = {
                 k: item[k]
@@ -189,14 +242,26 @@ class Vault:
                 action,
                 Jsonb(item),
                 action == "metadata",
-                mailai.DEEPSEEK_MODEL,
-                src.RULE,
+                clean_mail.MODEL if self.clean_enabled else mailai.DEEPSEEK_MODEL,
+                clean_mail.VERSION if self.clean_enabled else src.RULE,
                 fp,
                 m["id"],
             ),
         )
-        if action == "archive":
+        if action == "archive" or (self.clean_enabled and action == "review"):
             self.enqueue(c, m["id"], "archive")
+            if (
+                action == "archive"
+                and self.deep_enabled
+                and m["disposition"] == "review"
+            ):
+                # A later successful screen may follow an already archived review.
+                prior = c.execute(
+                    "SELECT state FROM jobs WHERE message=%s AND stage='archive'",
+                    (m["id"],),
+                ).fetchone()
+                if prior and prior["state"] in ("done", "review"):
+                    self.enqueue(c, m["id"], "deep")
         if (
             action in ("archive", "review")
             and m["live"]
@@ -210,12 +275,12 @@ class Vault:
         if stage == "deep" and not self.deep_enabled:
             return False
         with self.db() as c:
-            if stage == "deep":
+            if stage in ("deep", "screen"):
                 c.execute("SET LOCAL idle_in_transaction_session_timeout = '20min'")
             m = c.execute(
                 """SELECT m.*,j.attempts FROM jobs j JOIN messages m ON j.message=m.id
                 WHERE j.stage=%s AND j.state='pending' AND j.due<=now() AND m.owner_id=%s
-                ORDER BY m.live DESC,j.due,m.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED""",
+                ORDER BY m.live DESC,j.due,m.id LIMIT 1 FOR UPDATE OF j,m SKIP LOCKED""",
                 (stage, self.aid),
             ).fetchone()
             if not m:
@@ -262,8 +327,35 @@ class Vault:
                     else "pending"
                 )
             if (
+                stage == "screen"
+                and error
+                and state == "review"
+                and self.clean_enabled
+                and self.verified(m)
+            ):
+                report = {
+                    "state": "review",
+                    "error": error,
+                    "version": clean_mail.VERSION,
+                    "model": clean_mail.MODEL,
+                }
+                self.save_clean(c, m, report)
+                self.enqueue(c, m["id"], "archive")
+                c.execute(
+                    "UPDATE messages SET disposition='review',item=%s,result=%s WHERE id=%s",
+                    (
+                        Jsonb({**m["item"], "clean": report}),
+                        Jsonb({"reason": "正文清洗失败，待复核", "inquiry": False}),
+                        m["id"],
+                    ),
+                )
+                if m["live"] and m["direction"] == "received":
+                    self.enqueue(c, m["id"], "notify")
+            if (
                 stage == "archive"
                 and self.deep_enabled
+                and m["disposition"] == "archive"
+                and m["item"].get("clean", {}).get("state") == "complete"
                 and m["live"]
                 and state in ("done", "review")
             ):

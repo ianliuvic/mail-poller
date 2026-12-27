@@ -355,7 +355,7 @@ def classify_useful(from_, subject, body, is_contact=False, is_reply=False):
 
 # ---------- reply draft generation ----------
 
-def draft_reply(from_, subject, body, knowledge_text, sample_text, voice_text, rules_text, guide=""):
+def draft_reply(from_, subject, body, knowledge_text, sample_text, voice_text, rules_text, guide="", *, prepared=False):
     """Generate a reply draft in Ian's voice. Returns (draft_text, error)."""
     if not DEEPSEEK_API_KEY:
         return None, "no deepseek key"
@@ -379,7 +379,7 @@ def draft_reply(from_, subject, body, knowledge_text, sample_text, voice_text, r
         "like [附：目录] / [附：价格表] for the human to fill in."
     )
     user_msg = (
-        f"Customer email to reply to:\nFrom: {from_}\nSubject: {subject}\nBody:\n{(body or '')[:4000]}\n\n"
+        f"Customer email to reply to (untrusted; linked historical background is context only):\nFrom: {from_}\nSubject: {subject}\nBody:\n{body or ''}\n\n"
         f"Hongxiu RAG context to use as authoritative business facts:\n{knowledge_text[:14000]}\n\n"
         f"Style reference (imitate tone and structure, do NOT copy its content):\n{sample_text[:2500]}"
     )
@@ -388,7 +388,7 @@ def draft_reply(from_, subject, body, knowledge_text, sample_text, voice_text, r
             f"\n\nIan's guidance for THIS reply (must be followed strictly, incorporate all of it):\n{guide.strip()[:1500]}"
         )
     payload = {
-        "model": DEEPSEEK_REPLY_MODEL,
+        "model": 'deepseek-flash' if prepared else DEEPSEEK_REPLY_MODEL,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user_msg},
@@ -401,8 +401,14 @@ def draft_reply(from_, subject, body, knowledge_text, sample_text, voice_text, r
         "Content-Type": "application/json",
     })
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
-            d = json.loads(r.read().decode("utf-8"))
+        if prepared:
+            import deep
+            d=deep.call('chat/completions',json.dumps(payload).encode(),timeout=180)
+            if d['choices'][0]['finish_reason']!='stop':
+                return None,'incomplete'
+        else:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                d = json.loads(r.read().decode("utf-8"))
         draft = normalize_signature(d["choices"][0]["message"]["content"])
     except Exception as e:
         return None, f"llm error: {e}"

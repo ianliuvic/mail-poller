@@ -355,7 +355,7 @@ def save_mail_cache(cache):
     os.replace(tmp, MAIL_CACHE_FILE)
 
 
-def cache_mail(key, from_, subject, date, folder, body, attachments=None, max_entries=100):
+def cache_mail(key, from_, subject, date, folder, body, attachments=None, max_entries=100, analysis_body=None):
     """Cache an email's body so the 'view original' button can retrieve it later."""
     cache = load_mail_cache()
     cache[key] = {
@@ -365,6 +365,7 @@ def cache_mail(key, from_, subject, date, folder, body, attachments=None, max_en
         "date": date,
         "folder": folder,
         "body": (body or "")[:6000],
+        **({'analysis_body':analysis_body} if analysis_body is not None else {}),
         "attachments": attachments or [],
     }
     if len(cache) > max_entries:
@@ -716,19 +717,24 @@ def vault_notify(item, result, disposition):
     sender, subject = item['from'], item['subject']
     address = _extract_email(sender)
     folder = _folder_display(item['folder'])
-    body = item['body'] or mailai.html_to_text(item['html_body'])
+    original = item['body'] or mailai.html_to_text(item['html_body'])
+    body = original
+    if 'clean' in item:
+        import clean_mail
+        body = clean_mail.render(item['clean']) if item['clean']['state']=='complete' else ''
     summary = result['reason']
     buyer = disposition == 'archive' and result['inquiry'] and not (item['contact'] or item['reply'])
     label = ('客户' if item['contact'] else '回复' if item['reply'] else
              '泳装相关' if buyer else '待复核' if disposition == 'review' else '业务邮件')
-    cache_mail(key, sender, subject, item['date'], folder, body, item['attachments'])
+    cache_mail(key, sender, subject, item['date'], folder, original, item['attachments'],
+               analysis_body=body if 'clean' in item else None)
     if not notify_ledger.claim(key):
         raise Review('prior claim')
     log_stats(dict(type='mail', folder=folder, **{'from':sender}, email=address,
                    subject=subject, label=label, notify=True, summary=summary))
     try:
         if buyer and inquiry.notify_if_new_inquiry(mailbox=ACCOUNT_ID, folder=folder,
-                from_=sender, email=address, subject=subject, body=body, date=item['date'], strict=True):
+                from_=sender, email=address, subject=subject, body=body, date=item['date'], strict=True, prepared='clean' in item):
             return
         args = (folder,label,sender,subject,summary,item['date'],address,_extract_name(sender))
         if buyer or item['contact'] or item['reply']:
@@ -1436,19 +1442,22 @@ def _do_draft_reply(key, guide=""):
             return
         from_ = entry.get("from", "")
         subject = entry.get("subject", "")
-        body = entry.get("body", "")
+        body = entry.get('analysis_body',entry.get('body',''))
+        if 'analysis_body' in entry and not body:
+            feishu_send('邮件正文待复核，未生成草稿')
+            return
         text = f"{subject}\n{body}"
         categories = select_knowledge_categories(text)
         voice, rules = load_voice_and_rules()
         sample = load_sample_reply(categories)
         try:
-            knowledge, sources = hongxiu_rag.search_business_knowledge(subject, body, guide)
+            knowledge, sources = hongxiu_rag.search_business_knowledge(subject, body if 'analysis_body' in entry else body[:5000], guide)
             log(f"hongxiu rag reply context: {len(knowledge)} chars, {len(sources)} source(s)")
         except Exception as e:
             log("hongxiu rag reply lookup failed:", e)
             feishu_send("❌ Hongxiu RAG 检索失败，未生成草稿")
             return
-        draft, err = mailai.draft_reply(from_, subject, body, knowledge, sample, voice, rules, guide)
+        draft, err = mailai.draft_reply(from_, subject, body if 'analysis_body' in entry else body[:4000], knowledge, sample, voice, rules, guide, prepared='analysis_body' in entry)
         if err or not draft:
             feishu_send("❌ 草稿生成失败")
             return

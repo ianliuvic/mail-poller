@@ -131,7 +131,7 @@ def build_query(subject, body, guide=""):
         "payment, shipping methods and shipping time. If the knowledge base does not establish a "
         "fact, explicitly say that the fact is unavailable.",
         f"Subject: {(subject or '')[:800]}",
-        f"Customer message:\n{(body or '')[:5000]}",
+        f"Customer message:\n{body or ''}",
     ]
     if guide and guide.strip():
         parts.append(f"Reply guidance topics:\n{guide.strip()[:1200]}")
