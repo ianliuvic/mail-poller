@@ -17,6 +17,26 @@ import providers
 import vault_source as src
 
 
+def screen_diagnostic(exc):
+    # Never record exception text, payloads, or arbitrary provider codes.
+    stage = 'screen'
+    tb = exc.__traceback__
+    while tb:
+        name = tb.tb_frame.f_code.co_name
+        if name in ('lines', 'classify', '_classify', 'validate', 'assess', 'call', 'parent_context'):
+            stage = name
+        tb = tb.tb_next
+    reason = 'other'
+    if type(exc) is ValueError and len(exc.args)==1 and type(exc.args[0]) is str and exc.args[0] in (
+        'schema','segment','coverage or attribution','source mismatch','missing text',
+        'unknown question','context','unsupported summary','instructions','instruction source',
+        'instruction target','incomplete','triage','window triage','invalid model response'):
+        reason = exc.args[0].replace(' ', '_')
+    if isinstance(exc, json.JSONDecodeError):
+        reason = 'invalid_json'
+    return {'error_stage': stage, 'error_reason': reason}
+
+
 def config_path():
     return Path(os.environ["STATE_FILE"]).with_name("vault.private.json")
 
@@ -351,6 +371,9 @@ class Vault:
                         raise ValueError("stage")
             except Exception as e:  # noqa: BLE001 - persist failure class without mail content
                 error = type(e).__name__
+                if stage == 'screen':
+                    diagnostic = screen_diagnostic(e)
+                    print('screen_error', m['id'], m['attempts']+1, diagnostic['error_stage'], diagnostic['error_reason'], flush=True)
                 state = (
                     "review"
                     if isinstance(e, src.Review) or m["attempts"] >= 4
@@ -369,6 +392,7 @@ class Vault:
                     "version": clean_mail.VERSION,
                     "model": clean_mail.MODEL,
                 }
+                report.update(diagnostic)
                 self.save_clean(c, m, report)
                 self.enqueue(c, m["id"], "archive")
                 c.execute(
