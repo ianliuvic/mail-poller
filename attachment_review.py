@@ -90,7 +90,23 @@ def _current(context):
                 yield row[2]  # clean_mail.view: [id, linked question id, answer]
 
 
+import hx_diag as diag
+
+SYSTEM += diag.GUIDE
+
+
 def _validate(data, sid, units, context):
+    if isinstance(data, dict) and data.get("source_id") == sid:
+        data["facts"] = diag.array(data.get("facts"), "facts", 80)
+        u = data.get("uncertainties", [])
+        if not isinstance(u, list) or len(u) > 20 or not all(map(_text, u)):
+            diag.note("invalid_uncertainties", "uncertainties", "review")
+            u = ["invalid_uncertainties"]
+        data["uncertainties"] = u
+        for k, default in [("complete", False), ("conflict", True)]:
+            if type(data.get(k)) is not bool:
+                diag.note("invalid_boolean", k, "review")
+                data[k] = default
     if (
         not isinstance(data, dict)
         or data.get("source_id") != sid
@@ -111,8 +127,10 @@ def _validate(data, sid, units, context):
         or any(type(n) is not int for n in covered)
         or covered != list(range(1, len(units) + 1))
     ):
+        diag.note("incomplete_coverage", "attachment_review", "partial")
         issues.append("incomplete_coverage")
     if data["conflict"]:
+        diag.note("conflict", "attachment_review", "partial")
         issues.append("conflict")
     facts = []
     for fact in data["facts"]:
@@ -125,11 +143,13 @@ def _validate(data, sid, units, context):
                 or not 1 <= n <= len(units)
                 or type(line) != int
             ):
+                diag.note("invalid_pointer", "attachment_review", "partial")
                 issues.append("invalid_pointer")
                 continue
             _, loc, text = units[n - 1]
             parts = text.splitlines()
             if not 1 <= line <= len(parts):
+                diag.note("invalid_pointer", "attachment_review", "partial")
                 issues.append("invalid_pointer")
                 continue
             if (
@@ -137,6 +157,7 @@ def _validate(data, sid, units, context):
                 or not _text(fact.get("quote", parts[line - 1]))
                 or fact.get("quote", parts[line - 1]) not in parts[line - 1]
             ):
+                diag.note("invalid_pointer", "attachment_review", "partial")
                 issues.append("invalid_pointer")
                 continue
             fact = {
@@ -152,6 +173,7 @@ def _validate(data, sid, units, context):
             or not 1 <= fact["unit"] <= len(units)
             or not all(_text(fact.get(k)) for k in ("location", "quote", "value"))
         ):
+            diag.note("invalid_evidence", "attachment_review", "partial")
             issues.append("invalid_evidence")
             continue
         _, location, text = units[fact["unit"] - 1]
@@ -160,6 +182,7 @@ def _validate(data, sid, units, context):
             or fact["quote"] not in text
             or fact["value"] not in fact["quote"]
         ):
+            diag.note("invalid_evidence", "attachment_review", "partial")
             issues.append("invalid_evidence")
             continue
         record = {
@@ -169,6 +192,7 @@ def _validate(data, sid, units, context):
             record["line"] = fact["line"]
         facts.append(record)
     if not facts:
+        diag.note("no_evidence", "attachment_review", "partial")
         issues.append("no_evidence")
     usage, quote = data.get("usage"), data.get("usage_quote")
     if not (
@@ -176,6 +200,7 @@ def _validate(data, sid, units, context):
         and _text(quote)
         and any(isinstance(line, str) and quote in line for line in _current(context))
     ):
+        diag.note("unverified_usage", "attachment_review", "partial")
         issues.append("unverified_usage")
         usage = quote = ""
     evidence = [
@@ -247,7 +272,7 @@ def _session(call, model, context, sid, units, review, part=None):
         or choice["message"].get("refusal")
     ):
         raise ValueError("incomplete")
-    return _validate(json.loads(choice["message"]["content"]), sid, units, context)
+    return _validate(diag.parse(choice["message"]["content"]), sid, units, context)
 
 
 def review_attachment(
@@ -308,12 +333,19 @@ def review_attachment(
                 report["status"] = "partial"
                 report["uncertainties"].append("inconsistent_readings")
         except refused as exc:
+            diag.note("provider_refused", "attachment", "review", int(force))
             if not force and str(exc) == "provider_rejected_or_encrypted":
                 result["uncertainties"] = ["provider_rejected_or_encrypted"]
                 continue
             result.update(status="unsupported", uncertainties=["native_refused"])
             break
         except (OSError, ValueError, KeyError, IndexError, TypeError):
+            diag.note(
+                "reading_failed",
+                "attachment",
+                "review" if force else "retry",
+                int(force),
+            )
             # No exception text: it can contain provider data or message text.
             result["uncertainties"] = ["review_failed"]
             continue

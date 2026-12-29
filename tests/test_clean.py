@@ -111,9 +111,10 @@ class Validation(unittest.TestCase):
             with (
                 self.subTest(parts=parts),
                 patch.object(deep, "call", return_value=reply(parts)),
-                self.assertRaises(ValueError),
             ):
-                cm.classify({"body": "Yes"}, lambda: None)
+                _,report=cm.classify({"body": "Yes"}, lambda: None)
+                self.assertEqual(report['state'],'review')
+                self.assertEqual(''.join(s['text'] for s in report['segments']),'Yes')
 
     def test_no_rules_and_no_truncation(self):
         raw = "> " + ("old " * 1700) + "\r\n--\r\nY"

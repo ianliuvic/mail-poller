@@ -55,6 +55,9 @@ Distinguish archived and released instructions. History is background. If eviden
 )
 
 
+import hx_diag as diag
+
+
 def ask(system, content):
     payload = {
         "model": deep.MODEL,
@@ -63,7 +66,7 @@ def ask(system, content):
         "response_format": {"type": "json_object"},
         "max_tokens": 4096,
         "messages": [
-            {"role": "system", "content": system},
+            {"role": "system", "content": system + diag.GUIDE},
             {"role": "user", "content": content},
         ],
     }
@@ -72,7 +75,7 @@ def ask(system, content):
     ][0]
     if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
         raise ValueError("unfinished")
-    result = json.loads(choice["message"]["content"])
+    result = diag.parse(choice["message"]["content"])
     if not isinstance(result, dict):
         raise TypeError("schema")
     return result
@@ -92,6 +95,10 @@ def line(x):
 def read_lines(system, content):
     data = ask(system, content)
     lines = data["lines"]
+    if isinstance(lines, list) and len(lines) <= 160 and not all(map(line, lines)):
+        diag.note("invalid_page_line", "lines", "partial")
+        lines = list(filter(line, lines))
+        data["complete"] = False
     if (
         not isinstance(lines, list)
         or not 1 <= len(lines) <= 160
@@ -224,12 +231,14 @@ def objective(raw, ext, remaining):
     allowed = max(0, remaining - int(bool(notes)) - int(formulas))
     count = min(len(pages), allowed // 2)
     if count < len(pages):
+        diag.note("page_budget", "page_review", "partial")
         issues.append("page_budget")
     deadline = time.monotonic() + 360
     zooms = 0
     with ThreadPoolExecutor(max_workers=3) as pool:
         for i in range(0, count, 3):
             if time.monotonic() > deadline:
+                diag.note("page_deadline", "page_review", "partial")
                 issues.append("page_deadline")
                 break
             for key, first in pool.map(page, pages[i : min(i + 3, count)]):
@@ -238,9 +247,7 @@ def objective(raw, ext, remaining):
                 label = key + (
                     " sheet=" + m["sheet"]
                     if "sheet" in m
-                    else " slide=" + str(m["slide"])
-                    if "slide" in m
-                    else ""
+                    else " slide=" + str(m["slide"]) if "slide" in m else ""
                 )
                 if not first["ok"] and zooms < 3 and time.monotonic() < deadline:
                     zooms += 1
@@ -249,6 +256,7 @@ def objective(raw, ext, remaining):
                         m["retry_tiles"] = positions
                         attempts.append(page((key, images))[1])
                     except (ValueError, TypeError, KeyError, OSError, AttributeError):
+                        diag.note("zoom_unavailable", "page_review", "partial")
                         issues.append("zoom_unavailable")
                 cost += len(attempts)
                 history[key] = [a["ok"] for a in attempts]
@@ -256,12 +264,14 @@ def objective(raw, ext, remaining):
                 last = attempts[-1]
                 add(label, first["lines"] or last["lines"])
                 if not last["ok"]:
+                    diag.note("page_incomplete", "page_review", "partial")
                     issues.append("page_incomplete")
                 if (
                     len(attempts) > 1
                     and first["lines"]
                     and first["lines"] != last["lines"]
                 ):
+                    diag.note("reading_disagreement", "page_review", "partial")
                     issues.append("reading_disagreement")
                     add("retry:" + label, last["lines"])
     expected.extend(k for k, _ in pages if k not in history)
@@ -271,6 +281,7 @@ def objective(raw, ext, remaining):
             loc = "note:" + n["id"] + " " + n["location"]
             lines = n["text"].splitlines()
             if not line(loc) or not all(map(line, lines)):
+                diag.note("note_limit", "page_review", "partial")
                 issues.append("note_limit")
                 expected.append(n["id"])
                 continue
@@ -283,13 +294,17 @@ def objective(raw, ext, remaining):
                     not any(n["id"] in l and n["text"] in l for l in copied)
                     for n in notes
                 ):
+                    diag.note("note_uncertain", "page_review", "partial")
                     issues.append("note_uncertain")
             except Exception:  # noqa: BLE001 - independent note failure
+                diag.note("note_failed", "page_review", "partial")
                 issues.append("note_failed")
         else:
+            diag.note("note_budget", "page_review", "partial")
             issues.append("note_budget")
     if formulas:
         if cost >= remaining or not history:
+            diag.note("formula_budget", "page_review", "partial")
             issues.append("formula_budget")
         else:
             cost += 1
@@ -300,8 +315,10 @@ def objective(raw, ext, remaining):
                 )
                 add("native:formulas", lines)
                 if not ok or not all("=" in l for l in lines):
+                    diag.note("formula_incomplete", "page_review", "partial")
                     issues.append("formula_incomplete")
             except Exception:  # noqa: BLE001 - preserve page evidence
+                diag.note("formula_failed", "page_review", "partial")
                 issues.append("formula_failed")
                 cleanup = bool(ids)
             finally:
@@ -316,6 +333,7 @@ def objective(raw, ext, remaining):
                     except Exception:  # noqa: BLE001 - cleanup never presumed
                         cleanup = False
                 if not cleanup:
+                    diag.note("cleanup_unconfirmed", "page_review", "partial")
                     issues.append("cleanup_unconfirmed")
     data = {
         "annotations": notes,
@@ -328,6 +346,7 @@ def objective(raw, ext, remaining):
         "positions": meta,
     }
     if not valid(data) and not issues:
+        diag.note("coverage_limit", "page_review", "partial")
         issues.append("coverage_limit")
     return data
 
@@ -356,12 +375,20 @@ def review(ctx, sid, data):
     )
     tries = 0
     if not refs or len(payload.encode()) > 128000:
+        diag.note("no_evidence_or_limit", "page_review", "partial")
         issues.append("no_evidence_or_limit")
     else:
         for tries in (1, 2):
             try:
                 answer = ask(REVIEW, payload)
                 chosen = answer["refs"]
+                if isinstance(chosen, list) and len(chosen) <= 160:
+                    chosen = [
+                        j for j in chosen if type(j) is int and 1 <= j <= len(refs)
+                    ]
+                    if len(chosen) != len(answer["refs"]):
+                        diag.note("invalid_page_reference", "refs", "partial", tries)
+                        answer["complete"] = False
                 if (
                     not isinstance(chosen, list)
                     or not 1 <= len(chosen) <= 160
@@ -370,10 +397,14 @@ def review(ctx, sid, data):
                     raise ValueError("refs")
                 break
             except Exception:  # noqa: BLE001, S112 - no provider output in logs
+                diag.note(
+                    "purpose_failed", "refs", "retry" if tries == 1 else "review", tries
+                )
                 continue
         else:
             answer = {}
             chosen = []
+            diag.note("purpose_failure", "page_review", "partial")
             issues.append("purpose_failure")
         for j in dict.fromkeys(chosen):
             _, loc, text = refs[j - 1]
@@ -388,15 +419,19 @@ def review(ctx, sid, data):
                 }
             )
         if len(chosen) != len(facts):
+            diag.note("duplicate_ref", "page_review", "partial")
             issues.append("duplicate_ref")
         if answer.get("complete") is not True:
+            diag.note("incomplete_review", "page_review", "partial")
             issues.append("incomplete_review")
         if answer.get("conflict") is not False:
+            diag.note("conflict", "page_review", "partial")
             issues.append("conflict")
         doubts = answer.get("uncertainties")
         if isinstance(doubts, list) and len(doubts) <= 20 and all(map(line, doubts)):
             issues.extend(doubts)
         else:
+            diag.note("invalid_uncertainty", "page_review", "partial")
             issues.append("invalid_uncertainty")
         if (
             line(answer.get("usage"))
@@ -405,6 +440,7 @@ def review(ctx, sid, data):
         ):
             usage, quote = answer["usage"], answer["usage_quote"]
         else:
+            diag.note("unverified_usage", "page_review", "partial")
             issues.append("unverified_usage")
         try:
             from office_evidence import check_numbers
@@ -421,8 +457,10 @@ def review(ctx, sid, data):
                 for problem in numeric_checks:
                     issues.append("numeric:" + problem["code"])
         except (ImportError, TypeError, KeyError, ValueError, ArithmeticError):
+            diag.note("numeric_unverified", "page_review", "partial")
             issues.append("numeric_unverified")
     if set(covered) != set(data["expected"]):
+        diag.note("uncovered_sources", "page_review", "partial")
         issues.append("uncovered_sources")
     return {
         "status": "failed" if not facts else "partial" if issues else "complete",

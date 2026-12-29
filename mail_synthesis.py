@@ -75,6 +75,9 @@ SYSTEM += """
 For EVERY fact except background, include a literal current body substring or a linked current answer with its question, even for conflicts and missing information. An attachment ref by itself cannot establish a current request. If the body merely asks for review, report document-only observations as uncertain background. Include each note:comment, note:threadedComment and note:revision separately as uncertain background using its own exact file ref, keeping original numbers, units, codes and revision directions. Use the exact note text as value; keep source IDs, ref numbers, page numbers and locations out of the value. Never infer approval from notes. Include literal native formulas and marginal identifiers as background when available. Do not guess an identifier's role."""
 
 
+import hx_diag as diag
+
+
 def _text(value, limit=240):
     return (
         isinstance(value, str)
@@ -357,6 +360,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
             for sid, slot in part["sources"].items():
                 if slot != merged["sources"][sid]:
                     merged["sources"][sid].update(covered=False, use="unclear")
+                    diag.note("incomplete_attachments", "mail_synthesis", "partial")
                     issues.append("incomplete_attachments")
         merged.update(
             facts=facts,
@@ -377,6 +381,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         if row.get("message_id", mid) != mid:
             raise ValueError("attachment scope")
         if sid not in sources:
+            diag.note("unexpected_attachment", "mail_synthesis", "partial")
             issues.append("unexpected_attachment")
             continue
         slot = sources[sid]
@@ -398,9 +403,11 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
             data["unavailable"].append({"id": sid, "reason": slot["status"]})
     encoded = json.dumps(data, ensure_ascii=False)
     if len(encoded.encode()) > max_bytes:
+        diag.note("context_limit", "mail_synthesis", "partial")
         issues.append("context_limit")
         return out
     if not files and not (data["texts"].keys() - {"history"}):
+        diag.note("no_evidence", "mail_synthesis", "partial")
         issues.append("no_evidence")
         return out
     payload = {
@@ -410,7 +417,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         "max_tokens": 12000,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": SYSTEM},
+            {"role": "system", "content": SYSTEM + diag.GUIDE},
             {"role": "user", "content": encoded},
         ],
     }
@@ -419,6 +426,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
     except urllib.error.HTTPError as exc:
         if exc.code not in (400, 413, 422):
             raise
+        diag.note("provider_request_rejected", "mail_synthesis", "partial")
         issues.append("provider_request_rejected")
         return out
     try:
@@ -431,8 +439,16 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         choice = response["choices"][0]
         if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
             raise ValueError("incomplete")
-        result = json.loads(choice["message"]["content"])
-        coverage, facts = result["coverage"], result["facts"]
+        result = diag.parse(choice["message"]["content"])
+        coverage = diag.array(result.get("coverage", []), "coverage", 256)
+        facts = diag.array(result.get("facts"), "facts", 80)
+        valid = [
+            v for v in coverage if isinstance(v, dict) and isinstance(v.get("id"), str)
+        ]
+        if len(valid) != len(coverage):
+            diag.note("invalid_source_id", "coverage", "partial")
+            issues.append("invalid_coverage")
+        coverage = valid
         if (
             not isinstance(coverage, list)
             or not isinstance(facts, list)
@@ -445,7 +461,8 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
             sid = c["id"]
             try:
                 _resolve(c, lookup, {})
-            except ValueError:
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                diag.note("invalid_pointer", "mail_synthesis", "partial")
                 issues.append("invalid_pointer")
                 continue
             if (
@@ -455,6 +472,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
                 not in ("reference", "superseded", "current", "mixed", "unclear")
                 or not any(c.get("quote") == q for q, _ in files[sid])
             ):
+                diag.note("invalid_coverage", "mail_synthesis", "partial")
                 issues.append("invalid_coverage")
                 continue
             sources[sid].update(covered=True, use=c["use"], quote=c["quote"])
@@ -466,21 +484,23 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         ValueError,
         RecursionError,
     ):
+        diag.note("invalid_response", "mail_synthesis", "partial")
         issues.append("invalid_response")
         return out
     sender = "customer" if direction == "received" else "supplier"
     covered_files = {
         sid: spans for sid, spans in files.items() if sources[sid]["covered"]
     }
-    for row in facts:
+    for n, row in enumerate(facts):
         try:
             if isinstance(row, dict) and "uncertain" not in row:
                 row["uncertain"] = True
+                diag.note("missing_certainty", "mail_synthesis", "partial")
                 issues.append("missing_certainty")
             for span in row["evidence"]:
                 _resolve(span, lookup, data["texts"])
             out["facts"].append(_fact(row, data["texts"], covered_files, sender))
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
             out["rejected_facts"] += 1
             reason = str(exc) if isinstance(exc, ValueError) else "schema"
             if reason not in {
@@ -497,15 +517,19 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
             }:
                 reason = "schema"
             reasons = out["rejection_reasons"]
+            diag.note(reason.replace(" ", "_"), f"facts[{n}]", "review")
             reasons[reason] = reasons.get(reason, 0) + 1
     if not out["facts"]:
+        diag.note("no_supported_facts", "mail_synthesis", "partial")
         issues.append("no_supported_facts")
     if any(f["field"] == "conflict" for f in out["facts"]):
+        diag.note("manual_conflict", "mail_synthesis", "partial")
         issues.append("manual_conflict")
     if any(
         s["status"] != "complete" or not s["covered"] or s["use"] == "unclear"
         for s in sources.values()
     ):
+        diag.note("incomplete_attachments", "mail_synthesis", "partial")
         issues.append("incomplete_attachments")
     if not issues and not out["rejected_facts"]:
         out["state"] = "complete"

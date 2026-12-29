@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 import attachment_review
 import clean_mail
 import deep
+import hx_diag as diag
 import mail_synthesis
 from vault_source import Review
 
@@ -28,6 +29,7 @@ def context(item, objects):
             ):
                 raise Review("parent scope")
         except (TypeError, KeyError, ValueError) as exc:
+            diag.note("pipeline_step_failed", "attachment", "review")
             raise Review("parent scope") from exc
     view = clean_mail.view(report)
     body = []
@@ -64,9 +66,9 @@ def context(item, objects):
         "direction": item["direction"],
         "clean_body": "\n".join(body),
         "inline_replies": inline,
-        "history_summary": {"account_id": aid, "summary": "\n".join(history)}
-        if history
-        else None,
+        "history_summary": (
+            {"account_id": aid, "summary": "\n".join(history)} if history else None
+        ),
         "attachment_instructions": report.get("attachment_instructions", []),
         "source_map": {
             "message_key": item["key"],
@@ -103,6 +105,7 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
     try:
         ext = deep.extension(slot)
     except deep.Refused as exc:
+        diag.note("pipeline_step_failed", "attachment", "review")
         return unavailable(slot, str(exc), "unsupported")
     if not obj or obj.get("error"):
         return unavailable(slot, (obj or {}).get("error", "original_unavailable"))
@@ -120,6 +123,7 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
         try:
             return page_review.inspect(c, ctx, slot, obj, load(obj), ext, remaining)
         except Exception:  # noqa: BLE001 - isolate document failures
+            diag.note("pipeline_step_failed", "attachment", "review")
             return {
                 **unavailable(slot, "page_failure"),
                 "page_cost": remaining,
@@ -168,8 +172,10 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
             refused=deep.Refused,
         )
     except Review:
+        diag.note("pipeline_step_failed", "attachment", "review")
         result = unavailable(slot, "source_verification")
     except Exception:  # noqa: BLE001 - isolate storage/SDK failures, never log payloads
+        diag.note("pipeline_step_failed", "attachment", "review")
         result = unavailable(slot, "read_failure")
     finally:
         for fid in ids:
@@ -179,6 +185,7 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
                 ):
                     cleanup = False
             except (OSError, ValueError, TypeError, AttributeError, Review):
+                diag.note("pipeline_step_failed", "attachment", "review")
                 cleanup = False
     if not cleanup:
         result["uncertainties"].append("cleanup_unconfirmed")
@@ -255,6 +262,7 @@ def annotation_sources(ctx, saved):
                 ):
                     raise Review("annotation mismatch")
         except (ValueError, TypeError, KeyError, AttributeError, deep.Refused) as exc:
+            diag.note("pipeline_step_failed", "attachment", "review")
             raise Review("annotation schema") from exc
     return sources
 
@@ -349,6 +357,7 @@ def advance(c, m, fp, load, *, pages=False):
             ctx, deep.call, expected_attachment_ids=expected
         )
     except (ValueError, KeyError, TypeError) as exc:
+        diag.note("pipeline_step_failed", "attachment", "review")
         raise Review("synthesis scope") from exc
     finalize_annotations(report, annotations)
     report.update(

@@ -14,6 +14,7 @@ from pathlib import PurePath
 from psycopg.types.json import Jsonb
 
 import vault_source as src
+import hx_diag as diag
 
 MODEL = "deepseek-flash"
 VERSION = "pipeline-5"
@@ -356,14 +357,16 @@ def reading(
     }
     try:
         choice = call("chat/completions", json.dumps(payload).encode())["choices"][0]
-        data = json.loads(choice["message"]["content"])
+        data = diag.parse(choice["message"]["content"])
         if (
             choice["finish_reason"] != "stop"
             or choice["message"].get("refusal")
             or not check_reading(data)
         ):
+            diag.note('incomplete_transcript','units','review' if force else 'retry',int(force))
             return None, False, part
     except (ValueError, KeyError, IndexError, TypeError, urllib.error.HTTPError):
+        diag.note('transcript_failure','units','review' if force else 'retry',int(force))
         return None, False, part
     c.execute(
         """INSERT INTO file_readings(owner_id,digest,format,model,version,reading,checksum) VALUES (%s,%s,%s,%s,%s,%s,%s)

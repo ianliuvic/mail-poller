@@ -217,8 +217,9 @@ class Adapter(unittest.TestCase):
                 {"attachment_id": "a1", "quote": "Old", "line": 2}
             ],
         }
-        with self.assertRaises(ValueError):
-            clean_mail.validate(data, rows, None)
+        clean_mail.validate(data, rows, None)
+        self.assertEqual(data['attachment_instructions'],[])
+        self.assertEqual(data['basis'],[1])
 
 
 @unittest.skipUnless(os.getenv("PIPELINE_TRIAL"), "temporary PG only")

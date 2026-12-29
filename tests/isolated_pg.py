@@ -30,6 +30,9 @@ def main():
             ]:
                 admin.execute(stmt)
         with psycopg.connect(pg.get_uri(name), autocommit=True) as db:
+            if name == 'clean_trial':
+                # test_original_before_ai creates and drops a synthetic custody table.
+                db.execute('GRANT CREATE ON SCHEMA public TO clean_trial')
             for path in ["vault.sql", "deep.sql"]:
                 db.execute(
                     Path(path)

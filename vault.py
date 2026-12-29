@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import clean_mail
+import hx_diag as diag
 import mailai
 import providers
 import vault_source as src
@@ -222,6 +223,8 @@ class Vault:
             )
             fp = report["input_hash"]
             action = src.assess(result, item)
+            if action=='review' or report['state']!='complete':
+                diag.note('unconfirmed_triage' if action=='review' else 'unresolved_attribution','screen','review')
             if report["state"] != "complete":
                 action = "review"
                 result["reason"] = "正文归属或上下文待复核"
@@ -331,6 +334,7 @@ class Vault:
             if not m:
                 return False
             state = "done"
+            diag.bind('email',(self.aid,m['id']),stage,m['attempts'])
             error = None
             try:
                 with c.transaction():
@@ -343,6 +347,8 @@ class Vault:
                     elif stage == "archive":
                         objects = src.archive(self.adapter, self.cfg["r2"], m["item"])
                         if any(obj.get("error") for obj in objects):
+                            for n,obj in enumerate(objects):
+                                if obj.get('error'): diag.note('archive_object_failed',f'objects[{n}]','review')
                             state = "review"
                             error = "PartialArchive"
                         c.execute(
@@ -370,6 +376,7 @@ class Vault:
                     else:
                         raise ValueError("stage")
             except Exception as e:  # noqa: BLE001 - persist failure class without mail content
+                diag.note('job_exception','job','review' if isinstance(e,src.Review) or m['attempts']>=4 else 'retry')
                 error = type(e).__name__
                 if stage == 'screen':
                     diagnostic = screen_diagnostic(e)
