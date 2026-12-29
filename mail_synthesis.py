@@ -1,4 +1,4 @@
-"""One fresh DeepSeek request per message. No storage, tools or file access.
+"""Fresh scoped requests per message window. No storage, tools or file access.
 
 The adapter must select results by account AND message, including failed slots.
 Pass expected_attachment_ids from the original manifest to detect absent rows.
@@ -303,6 +303,73 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
     data["texts"] = _texts(context)
     data["attachment_instructions"] = context.get("attachment_instructions", [])
     max_bytes = min(max_bytes, MAX_BYTES)
+    # Keep the exact body and attachment scope. Each partial report is validated
+    # against its own slice before merging. Never silently discard a suffix.
+    body = data["texts"].get("body", "")
+    overhead = len(
+        json.dumps(
+            dict(data, texts={k: v for k, v in data["texts"].items() if k != "body"}),
+            ensure_ascii=False,
+        ).encode()
+    )
+    room = (max_bytes - overhead - 256) // 2
+    if room >= 1024 and len(json.dumps(body, ensure_ascii=False).encode()) > room:
+        chunks = []
+        start = 0
+        while start < len(body):
+            lo, hi = start, min(len(body), start + room)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if (
+                    len(json.dumps(body[start:mid], ensure_ascii=False).encode())
+                    <= room
+                ):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            chunks.append(
+                synthesize(
+                    dict(context, clean_body=body[start:lo]),
+                    call,
+                    expected_attachment_ids=expected,
+                    max_bytes=max_bytes,
+                )
+            )
+            if lo == len(body):
+                break
+            start = lo - min(240, (lo - start) // 4)
+        merged = chunks[0]
+        merged["windows"] = len(chunks)
+        seen = set()
+        facts = []
+        issues = []
+        usage = Counter()
+        rejects = Counter()
+        for part in chunks:
+            usage.update(part["usage"])
+            rejects.update(part["rejection_reasons"])
+            issues.extend(part["issues"])
+            for f in part["facts"]:
+                key = json.dumps(f, sort_keys=True)
+                if key not in seen:
+                    facts.append(f)
+                    seen.add(key)
+            for sid, slot in part["sources"].items():
+                if slot != merged["sources"][sid]:
+                    merged["sources"][sid].update(covered=False, use="unclear")
+                    issues.append("incomplete_attachments")
+        merged.update(
+            facts=facts,
+            issues=sorted(set(issues)),
+            usage=dict(usage),
+            rejected_facts=sum(p["rejected_facts"] for p in chunks),
+            rejection_reasons=dict(rejects),
+        )
+        if issues or rejects or any(p["state"] != "complete" for p in chunks):
+            merged["state"] = "partial"
+            for f in facts:
+                f["uncertain"] = True
+        return merged
     files = {}
     size = len(json.dumps(data, ensure_ascii=False).encode())
     for row in rows:

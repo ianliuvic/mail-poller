@@ -188,9 +188,11 @@ class Synthesis(unittest.TestCase):
         out = synthesize(ctx, call, max_bytes=400)
         self.assertEqual(out["sources"]["a1"]["status"], "over_limit")
         self.assertEqual(out["state"], "partial")
-        ctx["clean_body"] = "x" * 128001
-        self.assertIn("context_limit", synthesize(ctx, call)["issues"])
-        call.assert_called_once()
+        ctx["clean_body"] = "x" * 128001 + "Need 500"
+        merged = synthesize(ctx, call)
+        self.assertGreater(merged["windows"], 1)
+        self.assertEqual(call.call_count, 1 + merged["windows"])
+        self.assertEqual(merged["facts"][-1]["evidence"][0]["quote"], "Need 500")
 
     def test_scope_checked_before_call(self):
         call = Mock()

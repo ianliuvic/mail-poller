@@ -60,8 +60,6 @@ def lines(item):
     rows = []
     for key in ("body", "html_body"):
         raw = item.get(key, "")
-        if len(raw) > LIMIT:
-            raise Review("oversize")
         if key == "html_body":
             parser = Nodes()
             parser.feed(raw)
@@ -85,8 +83,8 @@ def lines(item):
             for line in data.splitlines(keepends=True):
                 text = line.rstrip("\r\n")
                 if text.strip():
-                    if raw[pos : pos + len(text)] != text or len(rows) >= 1200:
-                        raise Review("source-limit")
+                    if raw[pos : pos + len(text)] != text:
+                        raise Review("source-offset")
                     rows.append((key, pos, text))
                 pos += len(line)
     return rows
@@ -244,8 +242,7 @@ def validate(result, rows, parent):
     return out
 
 
-def classify(item, lookup):
-    rows = lines(item)
+def _input(item, rows, window):
     data = {
         k: item.get(k, "")
         for k in (
@@ -266,11 +263,26 @@ def classify(item, lookup):
     }
     data["lines"] = [[n, k, t] for n, (k, _, t) in enumerate(rows, 1)]
     data["plain_original"] = item.get("body", "")
+    if window:
+        data.pop("plain_original")
+        data.pop("html_body")
+        data["window"] = (
+            "One part of one email; classify these lines only. Mark uncertainty when context is missing."
+        )
+    return data
+
+
+def _classify(item, lookup, rows, window=False):
+    data = _input(item, rows, window)
     parent = None
     for attempt in range(2):
         encoded = json.dumps(data, ensure_ascii=False)
         if len(encoded.encode()) > LIMIT:
-            raise Review("oversize")
+            if parent:
+                parent = None
+                data.pop("parent")
+                break
+            raise Review("metadata-window")
         payload = {
             "model": MODEL,
             "temperature": 0,
@@ -278,7 +290,15 @@ def classify(item, lookup):
             "thinking": {"type": "disabled"},
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": SYSTEM},
+                {
+                    "role": "system",
+                    "content": SYSTEM
+                    if not (item.get("contact") or item.get("direction") == "sent")
+                    else SYSTEM.replace(
+                        "inquiry true only for clear current swimwear buyer inquiry.",
+                        "Skip inquiry classification. Always return inquiry false.",
+                    ),
+                },
                 {"role": "user", "content": encoded},
             ],
         }
@@ -338,7 +358,123 @@ def classify(item, lookup):
                 for i in {s["link"] for s in segments if s["link"] < 0}
             },
         }
+    if item.get("contact") or item.get("direction") == "sent":
+        triage["inquiry"] = False
     return triage, report
+
+
+def windows(rows, budget):
+    group = []
+    used = 0
+    for source, pos, text in rows:
+        while text:
+            lo, hi = 0, min(len(text), budget)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if (
+                    len(json.dumps(text[:mid], ensure_ascii=False).encode()) + 64
+                    <= budget
+                ):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if not lo:
+                raise Review("metadata-window")
+            piece = text[:lo]
+            cost = len(json.dumps(piece, ensure_ascii=False).encode()) + 64
+            if group and (used + cost > budget or len(group) >= 250):
+                yield group
+                group = []
+                used = 0
+            group.append((source, pos, piece))
+            used += cost
+            pos += lo
+            text = text[lo:]
+    if group:
+        yield group
+
+
+def classify(item, lookup):
+    rows = lines(item)
+    if (
+        len(rows) <= 250
+        and len(json.dumps(_input(item, rows, False), ensure_ascii=False).encode())
+        <= LIMIT
+    ):
+        return _classify(item, lookup, rows)
+    metadata = _input(item, [], True)
+    budget = LIMIT - len(json.dumps(metadata, ensure_ascii=False).encode()) - 1024
+    if budget < 512:
+        raise Review("metadata-window")
+    reports = []
+    votes = []
+    offset = 0
+    for group in windows(rows, budget):
+        vote, report = _classify(item, lambda: None, group, True)
+        votes.append(vote)
+        if (
+            type(vote["inquiry"]) is not bool
+            or type(vote["confidence"]) not in (int, float)
+            or not 0 <= vote["confidence"] <= 1
+        ):
+            raise ValueError("window triage")
+        reports.append(report)
+        for s in report["segments"]:
+            s["id"] += offset
+            if s["link"] > 0:
+                s["link"] += offset
+        for a in report["attachment_instructions"]:
+            a["line"] += offset
+        for name in ("basis", "context_ids"):
+            report[name] = [n + offset for n in report[name]]
+        offset += len(group)
+    if not votes:
+        raise Review("empty")
+    business = [v for v in votes if v["category"] == "business"]
+    vote = dict(
+        (business or votes)[0],
+        inquiry=any(v["inquiry"] for v in votes),
+        confidence=min(v["confidence"] for v in votes),
+    )
+    merged = {
+        name: [v for r in reports for v in r[name]]
+        for name in ("segments", "context_ids", "attachment_instructions")
+    }
+    # Restore contiguous pieces of a single physical line. Do not join across
+    # real newlines, changes in attribution or linked references.
+    combined = []
+    for s in merged["segments"]:
+        prev = combined[-1] if combined else None
+        if (
+            prev
+            and s["role"] == "new"
+            and prev["role"] == "new"
+            and not s["link"]
+            and not prev["link"]
+            and prev["source"] == s["source"]
+            and prev["start"] + len(prev["text"]) == s["start"]
+            and not merged["attachment_instructions"]
+        ):
+            prev["text"] += s["text"]
+        else:
+            combined.append(s)
+    merged["segments"] = combined
+    merged["basis"] = sorted(
+        {s["id"] for s in merged["segments"] if s["role"] in ("new", "answer")}
+    )
+    conflict = len({v["category"] for v in votes}) > 1
+    unresolved = any(
+        r["state"] != "complete"
+        and (r["basis"] or any(s["role"] == "uncertain" for s in r["segments"]))
+        for r in reports
+    )
+    merged.update(
+        version=VERSION,
+        model=MODEL,
+        input_hash=digest([r["input_hash"] for r in reports]),
+        state="review" if conflict or unresolved or not merged["basis"] else "complete",
+    )
+    return vote, merged
 
 
 def view(report):

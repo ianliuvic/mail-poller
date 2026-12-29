@@ -160,13 +160,30 @@ class Validation(unittest.TestCase):
 
     def test_limits_and_missing_parent(self):
         with patch.object(deep, "call", return_value=reply(needs=True)) as api:
-            with self.assertRaises(cm.Review):
-                cm.classify({"body": "x" * 97000}, lambda: None)
             _, r = cm.classify({"body": "Yes"}, lambda: None)
             self.assertEqual(r["state"], "review")
             with self.assertRaises(cm.Review):
                 cm.view(r)
             api.assert_called_once()
+
+    def test_full_window_coverage_and_known_contact(self):
+        def answer(_, payload):
+            req = json.loads(payload)
+            assert "Skip inquiry classification" in req["messages"][0]["content"]
+            rows = json.loads(req["messages"][1]["content"])["lines"]
+            return reply([[1, len(rows), "new", "sender", 0]])
+
+        raw = "a" * 97000 + "尾\n" + ("客户回复\n" * 1500)
+        with patch.object(deep, "call", side_effect=answer) as api:
+            vote, report = cm.classify(dict(body=raw, contact=True), lambda: None)
+        self.assertGreater(api.call_count, 5)
+        self.assertFalse(vote["inquiry"])
+        self.assertEqual(report["state"], "complete")
+        self.assertEqual(
+            "".join(s["text"] for s in report["segments"]), raw.replace("\n", "")
+        )
+        for s in report["segments"]:
+            self.assertTrue(raw.startswith(s["text"], s["start"]))
 
     def test_inline_and_context(self):
         with patch.object(
@@ -281,22 +298,46 @@ class Database(unittest.TestCase):
                 4,
             )
 
-    def test_oversize_safe_review(self):
+    def test_long_body(self):
         mid = self.insert(99, "x" * 98000)
-        with patch.object(deep, "call") as api:
+        with patch.object(deep, "call", return_value=reply()) as api:
             self.v.work("screen")
-            api.assert_not_called()
+            self.assertGreater(api.call_count, 1)
         with self.v.db() as c:
             row = c.execute("SELECT * FROM messages WHERE id=%s", (mid,)).fetchone()
             self.assertEqual(
-                (len(row["item"]["body"]), row["disposition"]), (98000, "review")
+                (len(row["item"]["body"]), row["disposition"]), (98000, "archive")
             )
-            self.assertFalse(
+            self.assertTrue(
                 c.execute(
                     "SELECT 1 FROM jobs WHERE message=%s AND stage in ('deep','followup')",
                     (mid,),
                 ).fetchone()
             )
+
+    def test_original_before_ai(self):
+        mid = self.insert(101, "Please quote")
+        with self.v.db() as c:
+            c.execute(
+                "CREATE TABLE original_ready(owner_id text,message bigint primary key,known boolean)"
+            )
+        try:
+            with patch.object(deep, "call", return_value=reply()) as api:
+                self.assertFalse(self.v.work("screen"))
+                api.assert_not_called()
+                with self.v.db() as c:
+                    c.execute("insert into original_ready values('a',%s,true)", (mid,))
+                self.assertTrue(self.v.work("screen"))
+                api.assert_called_once()
+            with self.v.db() as c:
+                row = c.execute(
+                    "select item,result from messages where id=%s", (mid,)
+                ).fetchone()
+                self.assertTrue(row["item"]["contact"])
+                self.assertFalse(row["result"]["inquiry"])
+        finally:
+            with self.v.db() as c:
+                c.execute("drop table original_ready")
 
     def test_file_cache(self):
         def parse(c, raw=b"file"):

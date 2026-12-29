@@ -85,6 +85,27 @@ class Unit(unittest.TestCase):
             group.assert_called_once()
             direct.assert_not_called()
 
+    def test_large_text_partial_fetch(self):
+        a, im = fake("a")
+        text = b"x" * (5 * 1024**2) + b"END"
+        meta = dict(size=len(text), encoding="7bit", charset="utf8")
+
+        def fetch(client, uid, fields):
+            offset, size = map(int, fields.split("<")[1][:-1].split("."))
+            self.assertLessEqual(size, src.TEXT_BLOCK)
+            return text[offset : offset + size]
+
+        with patch.object(
+            src, "sections", return_value=[("1", "text/plain", True, meta)]
+        ):
+            with patch.object(providers, "fetch", side_effect=fetch) as api:
+                _, item = src.project(im, a, "INBOX", 42, 1)
+                self.assertEqual(item["body"].encode(), text)
+                self.assertEqual(api.call_count, 6)
+            with patch.object(providers, "fetch", return_value=b""):
+                with self.assertRaisesRegex(ValueError, "incomplete text"):
+                    src.project(im, a, "INBOX", 42, 1)
+
     def test_sections(self):
         a, im = fake("a")
         _h, item = src.project(im, a, "Spam", 42, 1)

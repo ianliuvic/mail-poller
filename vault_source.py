@@ -16,7 +16,7 @@ import providers
 
 RULE = "triage-1"
 MAX_RAW = 25 * 1024**2
-MAX_TEXT = 5 * 1024**2
+TEXT_BLOCK = 1024**2
 
 
 class Review(Exception):
@@ -92,19 +92,19 @@ def project(c, adapter, folder, epoch, uid):
     plain = []
     html = []
     attachments = []
-    total = 0
     for section, kind, body, meta in sections(info[b"BODYSTRUCTURE"]):
         if not body:
             attachments.append(meta)
             continue
-        total += meta["size"]
-        if total > MAX_TEXT:
-            raise Review("text-limit")
-        data = providers.fetch(c, uid, f"BODY.PEEK[{section}]<0.{MAX_TEXT + 1}>")
-        if len(data) > MAX_TEXT:
-            raise Review("text-limit")
+        data = bytearray()
+        while len(data) < meta["size"]:
+            n = min(TEXT_BLOCK, meta["size"] - len(data))
+            block = providers.fetch(c, uid, f"BODY.PEEK[{section}]<{len(data)}.{n}>")
+            if len(block) != n:
+                raise ValueError("incomplete text section")
+            data.extend(block)
         part = email.message.Message()
-        part.set_payload(data)
+        part.set_payload(bytes(data))
         part["Content-Transfer-Encoding"] = meta["encoding"]
         decoded = part.get_payload(decode=True)
         try:

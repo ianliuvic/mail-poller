@@ -288,8 +288,22 @@ class Vault:
         with self.db() as c:
             if stage in ("deep", "screen"):
                 c.execute("SET LOCAL idle_in_transaction_session_timeout = '20min'")
+            ledger = (
+                stage == "screen"
+                and self.clean_enabled
+                and c.execute(
+                    "SELECT to_regclass('public.original_ready') AS rel"
+                ).fetchone()["rel"]
+                is not None
+            )
+            join = (
+                "JOIN public.original_ready a ON a.message=m.id AND a.owner_id=m.owner_id"
+                if ledger
+                else ""
+            )
+            marker = ",a.known AS history_known" if ledger else ""
             m = c.execute(
-                """SELECT m.*,j.attempts FROM jobs j JOIN messages m ON j.message=m.id
+                f"""SELECT m.*,j.attempts{marker} FROM jobs j JOIN messages m ON j.message=m.id {join}
                 WHERE j.stage=%s AND j.state='pending' AND j.due<=now() AND m.owner_id=%s
                 ORDER BY m.live DESC,j.due,m.id LIMIT 1 FOR UPDATE OF j,m SKIP LOCKED""",
                 (stage, self.aid),
@@ -303,6 +317,8 @@ class Vault:
                     if stage == "fetch":
                         self.capture(c, m, context)
                     elif stage == "screen":
+                        if m.get("history_known"):
+                            m["item"] = dict(m["item"], contact=True)
                         state = self.screen(c, m)
                     elif stage == "archive":
                         objects = src.archive(self.adapter, self.cfg["r2"], m["item"])
