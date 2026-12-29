@@ -64,8 +64,8 @@ For CSV, tables and short text prefer exact line pointers instead of copying:
 transcript unit, counting newline-separated lines, including headers and blanks.
 Include the header and every relevant row separately. The application resolves
 the pointer to its exact text, value and original unit location. Do not add
-other fields to pointer facts. Never count lines of the native preview. When
-line_refs are provided for a table, return only line pointers for those facts.
+other fields to pointer facts. Never count lines of the native preview. Pointers
+are optional; omit unreliable line numbers. Leave unsupported fields empty.
 In a commercial RFQ, quote a tech pack means provide a price quotation."""
 
 
@@ -133,13 +133,19 @@ def _validate(data, sid, units, context):
         diag.note("conflict", "attachment_review", "partial")
         issues.append("conflict")
     facts = []
-    for fact in data["facts"]:
+    for i, fact in enumerate(data["facts"]):
+        if isinstance(fact,dict) and fact.get('source_id') == sid and type(fact.get('unit')) is int and 1 <= fact['unit'] <= len(units):
+            _, loc, text = units[fact['unit']-1]
+            q = fact.get('quote')
+            if _text(q) and q in text and fact.get('location',loc) == loc:
+                fact = dict(fact, location=loc)
+                if 'line' in fact and (type(fact['line']) is not int or not 1 <= fact['line'] <= len(text.splitlines()) or q not in text.splitlines()[fact['line']-1]):
+                    diag.note('ignored_line_hint',f'facts[{i}].line')
+                    del fact['line']
         if isinstance(fact, dict) and "line" in fact:
             n, line = fact.get("unit"), fact["line"]
             if (
-                not set(fact)
-                <= {"source_id", "unit", "line", "quote", "location", "value"}
-                or type(n) != int
+                type(n) != int
                 or not 1 <= n <= len(units)
                 or type(line) != int
             ):
@@ -323,6 +329,7 @@ def review_attachment(
         try:
             transcript, reused, part = read(force)
             if (force and reused) or not check_reading(transcript):
+                diag.note('incomplete_reading','units','review' if force else 'retry',int(force))
                 result["uncertainties"] = ["incomplete_reading"]
                 continue
             units = transcript["units"]

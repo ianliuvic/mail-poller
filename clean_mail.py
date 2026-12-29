@@ -148,6 +148,8 @@ def validate(result, rows, parent):
                 p.get("speaker"),
                 p.get("link", 0),
             ] + ([p["text"]] if "text" in p else [])
+        if isinstance(p,list) and len(p) == 2 and len(parts) == len(rows) and isinstance(p[0],str):
+            p = [n+1,n+1,*p]
         if not (
             isinstance(p, list)
             and 4 <= len(p) <= 6
@@ -156,7 +158,6 @@ def validate(result, rows, parent):
             and 1 <= p[0] <= p[1] <= len(rows)
         ):
             diag.note("invalid_range", f"segments[{n}]", "review")
-            result["needs_parent"] = True
             continue
         available -= p[1] - p[0] + 1
         if available < 0:
@@ -173,6 +174,9 @@ def validate(result, rows, parent):
             role, speaker = p[2:4]
             link = p[4] if len(p) > 4 and type(p[4]) is int else 0
             text = p[5] if len(p) == 6 else line
+            if len(group)==1 and len(p)==6 and text != line and (text is None or isinstance(text,str) and ' '.join(text.split()) == ' '.join(line.split())):
+                diag.note('ignored_transcription_format',f'segments[{i-1}].text')
+                text = line
             if not (
                 isinstance(role, str)
                 and role in ROLES
@@ -466,7 +470,9 @@ def classify(item, lookup):
             or type(vote["confidence"]) not in (int, float)
             or not 0 <= vote["confidence"] <= 1
         ):
-            raise ValueError("window triage")
+            diag.note('unconfirmed_window_vote', f'windows[{len(votes)-1}].triage', 'review')
+            vote.update(inquiry=False, confidence=0, action='review')
+            report['state'] = 'review'
         reports.append(report)
         for s in report["segments"]:
             s["id"] += offset
@@ -517,6 +523,8 @@ def classify(item, lookup):
         and (r["basis"] or any(s["role"] == "uncertain" for s in r["segments"]))
         for r in reports
     )
+    if conflict or unresolved or not merged['basis']:
+        diag.note('window_disagreement' if conflict else 'window_attribution_unresolved', 'windows', 'review')
     merged.update(
         version=VERSION,
         model=MODEL,

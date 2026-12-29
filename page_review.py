@@ -94,7 +94,10 @@ def line(x):
 
 def read_lines(system, content):
     data = ask(system, content)
-    lines = data["lines"]
+    lines = data.get("lines")
+    if isinstance(lines, str):
+        diag.note('single_transcript_block','lines','normalized')
+        lines = lines.splitlines()
     if isinstance(lines, list) and len(lines) <= 160 and not all(map(line, lines)):
         diag.note("invalid_page_line", "lines", "partial")
         lines = list(filter(line, lines))
@@ -123,6 +126,7 @@ def page(entry):
             ],
         )
     except Exception:  # noqa: BLE001 - never log raw model or document data
+        diag.note('page_transcription_failed','page.lines','partial')
         lines, ok = [], False
     return key, {"lines": lines, "ok": ok}
 
@@ -241,7 +245,7 @@ def objective(raw, ext, remaining):
                 diag.note("page_deadline", "page_review", "partial")
                 issues.append("page_deadline")
                 break
-            for key, first in pool.map(page, pages[i : min(i + 3, count)]):
+            for key, first in pool.map(diag.contextual(page), pages[i : min(i + 3, count)]):
                 attempts = [first]
                 m = meta[key]
                 label = key + (
@@ -381,7 +385,10 @@ def review(ctx, sid, data):
         for tries in (1, 2):
             try:
                 answer = ask(REVIEW, payload)
-                chosen = answer["refs"]
+                chosen = answer.get("refs")
+                if type(chosen) is int:
+                    diag.note('single_page_reference','refs','normalized',tries)
+                    chosen = answer['refs'] = [chosen]
                 if isinstance(chosen, list) and len(chosen) <= 160:
                     chosen = [
                         j for j in chosen if type(j) is int and 1 <= j <= len(refs)
@@ -488,10 +495,12 @@ def inspect(c, ctx, slot, obj, raw, ext, remaining):
         or len(raw) != obj["size"]
         or obj["key"] != f"{aid}/quarantine/{sha}"
     ):
+        diag.note('source_verification_failed','attachment.sha256','review')
         return unavailable(slot, "source_verification")
     try:
         deep.verify_format(raw, ext)
     except deep.Refused:
+        diag.note('signature_mismatch','attachment.signature','review')
         return unavailable(slot, "signature_mismatch")
     key = (aid, sha, ext, deep.MODEL, VERSION)
     old = c.execute(
@@ -505,6 +514,7 @@ def inspect(c, ctx, slot, obj, raw, ext, remaining):
         if old:
             deep.invalidate(c, key)
         if remaining < 2:
+            diag.note('page_budget_exhausted','attachment.pages','review')
             return unavailable(slot, "page_budget")
         try:
             data = objective(raw, ext, remaining)
@@ -516,6 +526,7 @@ def inspect(c, ctx, slot, obj, raw, ext, remaining):
             AttributeError,
             RecursionError,
         ):
+            diag.note('isolated_render_unavailable','attachment.render','review')
             return unavailable(slot, "isolated_render_unavailable")
     report = review(ctx, slot["attachment_id"], data)
     if report["status"] == "complete" and valid(data):

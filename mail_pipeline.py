@@ -29,7 +29,7 @@ def context(item, objects):
             ):
                 raise Review("parent scope")
         except (TypeError, KeyError, ValueError) as exc:
-            diag.note("pipeline_step_failed", "attachment", "review")
+            diag.note("invalid_parent_scope", "clean.parent", "review")
             raise Review("parent scope") from exc
     view = clean_mail.view(report)
     body = []
@@ -37,13 +37,16 @@ def context(item, objects):
     history = []
     for i, speaker, text in view["background_only"]:
         history.append(f"[{i} {speaker}] {text}")
+    pairs = []
     for s in report["segments"]:
         if s["role"] == "new":
             body.append(s["text"])
         if s["role"] == "answer":
             q = [text for n, _, text in view["background_only"] if n == s["link"]]
             if len(q) != 1:
-                raise Review("ambiguous question")
+                diag.note("ambiguous_question", "segments.link", "partial")
+                continue
+            pairs.append([s["link"], s["id"]])
             inline.append({"question": q[0], "answer": s["text"]})
     manifest = []
     for n, meta in enumerate(item["attachments"], 1):
@@ -66,6 +69,7 @@ def context(item, objects):
         "direction": item["direction"],
         "clean_body": "\n".join(body),
         "inline_replies": inline,
+        "unresolved_inline": len(pairs) != sum(s['role']=='answer' for s in report['segments']),
         "history_summary": (
             {"account_id": aid, "summary": "\n".join(history)} if history else None
         ),
@@ -74,11 +78,7 @@ def context(item, objects):
             "message_key": item["key"],
             "parent_key": parent["key"] if parent else None,
             "body": [s["id"] for s in report["segments"] if s["role"] == "new"],
-            "inline": [
-                [s["link"], s["id"]]
-                for s in report["segments"]
-                if s["role"] == "answer"
-            ],
+            "inline": pairs,
         },
         "attachments": manifest,
     }
@@ -105,13 +105,16 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
     try:
         ext = deep.extension(slot)
     except deep.Refused as exc:
-        diag.note("pipeline_step_failed", "attachment", "review")
+        diag.note("extension_or_mime_refused", "attachment.content_type", "review")
         return unavailable(slot, str(exc), "unsupported")
     if not obj or obj.get("error"):
+        diag.note('original_unavailable','attachment.object','review')
         return unavailable(slot, (obj or {}).get("error", "original_unavailable"))
     if obj.get("key") != f"{aid}/quarantine/{slot['sha256']}" or not slot["sha256"]:
+        diag.note('ownership_or_digest_mismatch','attachment.key','review')
         return unavailable(slot, "ownership_or_digest")
     if type(obj.get("size")) != int or not 0 < obj["size"] <= deep.MAX_FILE:
+        diag.note('attachment_size_limit','attachment.size','review')
         return unavailable(slot, "file_limit", "unsupported")
     import render_transport
 
@@ -123,7 +126,7 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
         try:
             return page_review.inspect(c, ctx, slot, obj, load(obj), ext, remaining)
         except Exception:  # noqa: BLE001 - isolate document failures
-            diag.note("pipeline_step_failed", "attachment", "review")
+            diag.note("page_inspection_failed", "attachment.pages", "review")
             return {
                 **unavailable(slot, "page_failure"),
                 "page_cost": remaining,
@@ -172,10 +175,10 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
             refused=deep.Refused,
         )
     except Review:
-        diag.note("pipeline_step_failed", "attachment", "review")
+        diag.note("source_verification_failed", "attachment.sha256", "review")
         result = unavailable(slot, "source_verification")
     except Exception:  # noqa: BLE001 - isolate storage/SDK failures, never log payloads
-        diag.note("pipeline_step_failed", "attachment", "review")
+        diag.note("attachment_read_failed", "attachment.reading", "review")
         result = unavailable(slot, "read_failure")
     finally:
         for fid in ids:
@@ -183,9 +186,10 @@ def inspect_one(c, ctx, slot, obj, load, *, pages=False, remaining=0):
                 if not deep.call("files/" + fid, method="DELETE", timeout=12).get(
                     "deleted"
                 ):
+                    diag.note('cleanup_unconfirmed','provider.files.deleted','review')
                     cleanup = False
             except (OSError, ValueError, TypeError, AttributeError, Review):
-                diag.note("pipeline_step_failed", "attachment", "review")
+                diag.note("cleanup_failed", "provider.files.deleted", "review")
                 cleanup = False
     if not cleanup:
         result["uncertainties"].append("cleanup_unconfirmed")
@@ -262,7 +266,7 @@ def annotation_sources(ctx, saved):
                 ):
                     raise Review("annotation mismatch")
         except (ValueError, TypeError, KeyError, AttributeError, deep.Refused) as exc:
-            diag.note("pipeline_step_failed", "attachment", "review")
+            diag.note("annotation_schema_mismatch", "attachment.annotations", "review")
             raise Review("annotation schema") from exc
     return sources
 
@@ -325,6 +329,7 @@ def advance(c, m, fp, load, *, pages=False):
             if not row.get("retry"):
                 continue
         if over:
+            diag.note('attachment_request_limit',f'attachments[{n-1}]','review')
             report = unavailable(slot, "request_limit", "unsupported")
         elif processed:
             continue
@@ -357,9 +362,14 @@ def advance(c, m, fp, load, *, pages=False):
             ctx, deep.call, expected_attachment_ids=expected
         )
     except (ValueError, KeyError, TypeError) as exc:
-        diag.note("pipeline_step_failed", "attachment", "review")
+        diag.note("synthesis_scope_failed", "synthesis.sources", "review")
         raise Review("synthesis scope") from exc
     finalize_annotations(report, annotations)
+    if ctx['unresolved_inline']:
+        report['state'] = 'partial'
+        report['issues'].append('ambiguous_question')
+        for fact in report['facts']:
+            fact['uncertain'] = True
     report.update(
         attachments=ctx["attachments"],
         cleanup_confirmed=all(r["cleanup_confirmed"] for r in ctx["attachments"]),

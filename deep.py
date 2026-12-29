@@ -90,8 +90,15 @@ def call(path, body=None, mime="application/json", method=None, timeout=90):
         {"Content-Type": mime, "Authorization": "Bearer " + key},
         method=method,
     )
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
-        return json.loads(response.read(256 * 1024))
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
+            return json.loads(response.read(256 * 1024))
+    except urllib.error.HTTPError as exc:
+        diag.note('provider_http_'+str(exc.code) if type(exc.code) is int else 'provider_http_failure', 'response.status', 'failed')
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        diag.note('provider_transport' if isinstance(exc,OSError) else 'provider_invalid_json', 'response', 'failed')
+        raise
 
 
 def extension(meta):
@@ -358,6 +365,15 @@ def reading(
     try:
         choice = call("chat/completions", json.dumps(payload).encode())["choices"][0]
         data = diag.parse(choice["message"]["content"])
+        # Project only the transcript; never cache unrelated model output.
+        data = {k:data.get(k) for k in ('complete','count','units')}
+        if isinstance(data['units'],dict):
+            data['units'] = [data['units']]
+        if isinstance(data['units'],list) and len(data['units']) <= 100:
+            for i, unit in enumerate(data['units']):
+                if isinstance(unit,dict):
+                    data['units'][i] = [unit.get('unit',unit.get('number')),unit.get('location'),unit.get('text')]
+                    diag.note('named_transcript_unit',f'units[{i}]','normalized')
         if (
             choice["finish_reason"] != "stop"
             or choice["message"].get("refusal")

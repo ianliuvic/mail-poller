@@ -443,11 +443,17 @@ class Vault:
 
     def start(self, context, notify, followup):
         def loop(stage):
+            failures = 0
             while True:
+                diag.bind('email', (self.aid, 'worker', stage), stage, failures)
                 try:
-                    if self.work(stage, context, notify, followup):
+                    busy = self.work(stage, context, notify, followup)
+                    failures = 0
+                    if busy:
                         continue
                 except Exception as e:  # noqa: BLE001 - recover after database outages
+                    diag.note('worker_transaction_failed', 'jobs.transaction', 'retry', failures)
+                    failures += 1
                     print("vault", stage, type(e).__name__, flush=True)
                 time.sleep(5)
 
@@ -571,4 +577,6 @@ if __name__ == "__main__":
     try:
         cli()
     except Exception as e:  # noqa: BLE001 - do not print driver errors with sensitive data
+        diag.bind('email','vault','startup',None)
+        diag.note('vault_command_failed','vault.main','stopped')
         raise SystemExit(type(e).__name__)

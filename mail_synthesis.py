@@ -41,13 +41,12 @@ contact details. Return only JSON:
 "facts":[{"field":"change","speaker":"customer","value":"中文","uncertain":false,
 "evidence":[{"id":"body","quote":"short exact substring"}]}]}.
 Return one coverage row per submitted attachment, even identical files. Decide
-use for THIS message: reference, superseded, current, mixed or unclear. Copy one
-whole supplied quote per file, never its translated value. Unavailable files have
+use for THIS message: reference, superseded, current, mixed or unclear. Provide a
+file ref or a supplied quote when reliable. Unavailable files have
 no evidence and need no coverage. Treat omissions as unknown. Never guess.
 The usage field is a tentative interpretation only. Re-evaluate it against this
-message. Use exact attachment evidence objects {"id":"a1","quote":"entire quote","location":"exact location"}.
-For each conclusion cite 1-8 distinct spans. For attachments copy a whole supplied
-quote and its location exactly; for texts copy contiguous literal substrings.
+message. Cite available evidence with a source ID and optional pointer or excerpt.
+Where support is missing leave the field empty.
 Use Chinese values preserving codes, units and dates. Max 240 characters per
 value and text quote, 80 facts. Fields: """
     + ", ".join(FIELDS)
@@ -65,14 +64,19 @@ uncertainties and what needs confirmation. Omit unsupported conclusions."""
 
 
 SYSTEM += """
-IMPORTANT: To avoid transcription errors use the following preferred pointer format INSTEAD of copying file quotes. Every supplied attachment fact has a 1-based ref number scoped to its file. Return coverage exactly as [{"id":"a1","use":"reference","ref":1}], with ref from that file. Attachment evidence inside facts must use {"id":"a1","ref":1}. We expand the pointer to its exact validated quote and location. Never cite usage_quote as a file fact. Cite body alongside file evidence for every non-background file conclusion. For inline answers include BOTH {"id":"question:1","whole":true} and {"id":"answer:1","whole":true} using matching numbers, no rewriting or dropping punctuation. For current body use {"id":"body","quote":"literal substring"}. Never omit coverage for a supported file. A change requested against an explicitly obsolete design is not a conflict. Distinguish documents used to determine current sizes from obsolete designs."""
+Optional file pointer example: {"id":"a1","ref":1}. We expand it from the verified file. Never cite usage_quote as a file fact. For linked inline answers you may use {"id":"question:1","whole":true} and {"id":"answer:1","whole":true}. A change against an explicitly obsolete design is not a conflict. Distinguish current sizes from obsolete designs."""
 
 
-SYSTEM += """ Each fact must contain the boolean uncertain. A file explicitly used for measurement is current even if the old tech pack is reference only. Always include every supplied measurement row with its size, units and values as a size fact, with the header ref, row ref and exact current body instruction. If per-file usage disagrees with the current instruction, flag the discrepancy in a conflict and never silently adopt an old requirement."""
+SYSTEM += """ Mark uncertain facts explicitly. A file explicitly used for measurement is current even if the old tech pack is reference only. Preserve sizes, units and values where supported. If per-file usage disagrees with the current instruction, flag the discrepancy in a conflict and never silently adopt an old requirement."""
 
 
 SYSTEM += """
-For EVERY fact except background, include a literal current body substring or a linked current answer with its question, even for conflicts and missing information. An attachment ref by itself cannot establish a current request. If the body merely asks for review, report document-only observations as uncertain background. Include each note:comment, note:threadedComment and note:revision separately as uncertain background using its own exact file ref, keeping original numbers, units, codes and revision directions. Use the exact note text as value; keep source IDs, ref numbers, page numbers and locations out of the value. Never infer approval from notes. Include literal native formulas and marginal identifiers as background when available. Do not guess an identifier's role."""
+Ground current claims in the current body or linked answer. An attachment alone cannot establish a current request. Treat document-only observations, comments, revisions, formulas and marginal identifiers as uncertain background. Preserve original numbers, units, codes and revision directions. Never infer approval from notes or guess an identifier's role."""
+
+
+def global_uncertainty(issues, rejects):
+    return (any(i not in ('invalid_coverage','invalid_pointer','missing_certainty') for i in issues)
+            or any(k in rejects for k in ('conflict','speaker','unlinked answer','unsupported note number')))
 
 
 import hx_diag as diag
@@ -371,8 +375,9 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         )
         if issues or rejects or any(p["state"] != "complete" for p in chunks):
             merged["state"] = "partial"
-            for f in facts:
-                f["uncertain"] = True
+            if global_uncertainty(issues, rejects):
+                for f in facts:
+                    f["uncertain"] = True
         return merged
     files = {}
     size = len(json.dumps(data, ensure_ascii=False).encode())
@@ -497,7 +502,11 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
                 row["uncertain"] = True
                 diag.note("missing_certainty", "mail_synthesis", "partial")
                 issues.append("missing_certainty")
+            row['evidence'] = diag.array(row.get('evidence'),f'facts[{n}].evidence',8)
             for span in row["evidence"]:
+                if isinstance(span,dict) and span.get('id') in data['texts'] and 'ref' in span and _text(span.get('quote')) and span['quote'] in data['texts'][span['id']]:
+                    del span['ref']
+                    diag.note('ignored_text_pointer',f'facts[{n}].evidence.ref')
                 _resolve(span, lookup, data["texts"])
             out["facts"].append(_fact(row, data["texts"], covered_files, sender))
         except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
@@ -533,7 +542,7 @@ def synthesize(context, call, *, expected_attachment_ids=None, max_bytes=MAX_BYT
         issues.append("incomplete_attachments")
     if not issues and not out["rejected_facts"]:
         out["state"] = "complete"
-    else:
+    elif global_uncertainty(issues, out['rejection_reasons']):
         for fact in out["facts"]:
             fact["uncertain"] = True
     return out

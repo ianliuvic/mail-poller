@@ -313,6 +313,9 @@ def archive(adapter, cfg, item):
                 raise Review("attachment-limit-or-nested")
             objects.append(store(cfg, adapter.id, data, "quarantine"))
         except Exception as exc:  # Preserve verified siblings and EML.
+            import hx_diag as diag
+            diag.note('attachment_decode_or_limit' if isinstance(exc, Review) else 'attachment_storage_failed',
+                      f'objects[{len(objects)}]', 'partial' if 'clean' in item else 'retry')
             if "clean" not in item:
                 raise
             objects.append(
